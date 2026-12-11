@@ -1,0 +1,416 @@
+"""Dashboard projections and calendar exports for authenticated administrators."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from astrbot.api.web import error_response, json_response, request
+
+from .bulletin import OFFICIAL_LINK, announcement_links
+from .config import REPORT_SECTIONS, config_strings
+from .models import parse_iso
+
+THEMES = ("rhodes", "night", "paper")
+
+
+def export_ics(snapshot) -> str:
+    """Export timed events with stable identifiers and RFC 5545 line folding.
+
+    Args:
+        snapshot: The current calendar snapshot.
+
+    Returns:
+        UTF-8 calendar text with CRLF line endings.
+    """
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//AstrBot//Ark Calendar//ZH",
+        "CALSCALE:GREGORIAN",
+        "X-WR-CALNAME:方舟日历",
+    ]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    seen = set()
+    for item in [*snapshot.events, *snapshot.long_term_events, *snapshot.gacha_pools]:
+        try:
+            start, end = (
+                parse_iso(x).astimezone(timezone.utc) for x in (item.start, item.end)
+            )
+        except (ValueError, TypeError, AttributeError):
+            continue
+        key = item.id or f"{item.name}|{item.start}"
+        uid = hashlib.sha256(f"{item.category}|{key}".encode()).hexdigest()[:32]
+        if uid in seen or end <= start:
+            continue
+        seen.add(uid)
+        text = (
+            re.sub(r"[\r\n]+", " ", item.name)
+            .replace("\\", "\\\\")
+            .replace(";", "\\;")
+            .replace(",", "\\,")
+        )
+        lines.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:{uid}@ark-calendar.local",
+                f"DTSTAMP:{stamp}",
+                f"DTSTART:{start:%Y%m%dT%H%M%SZ}",
+                f"DTEND:{end:%Y%m%dT%H%M%SZ}",
+                f"SUMMARY:{text}",
+                "END:VEVENT",
+            ]
+        )
+    lines.append("END:VCALENDAR")
+    result = []
+    for line in lines:
+        current = ""
+        for char in line:
+            if len((current + char).encode()) > 75:
+                result.append(current)
+                current = " "
+            current += char
+        result.append(current)
+    return "\r\n".join(result) + "\r\n"
+
+
+class CalendarPage:
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.lock = asyncio.Lock()
+        self.usage = None
+        for method, name, handler in (
+            ("GET", "overview", self.overview),
+            ("POST", "action", self.action),
+        ):
+            plugin.context.register_web_api(
+                f"/astrbot_plugin_ark_calendar/page/{name}",
+                handler,
+                [method],
+                "Manage calendar reports",
+            )
+
+    def disk_usage(self):
+        """Measure the four dashboard directories, excluding subscription files.
+
+        Returns:
+            Total file size and count per cache directory.
+        """
+        result = {}
+        for key in ("cache", "assets", "render", "bilibili_gacha_banners"):
+            folder = self.plugin.data_dir / key
+            size = count = 0
+            if folder.is_dir() and not folder.is_symlink():
+                for path in folder.rglob("*"):
+                    try:
+                        if (
+                            path.is_file()
+                            and not path.is_symlink()
+                            and path.resolve().is_relative_to(folder.resolve())
+                        ):
+                            size += path.stat().st_size
+                            count += 1
+                    except OSError:
+                        continue
+            result[key] = {"bytes": size, "count": count}
+        return result
+
+    async def overview(self):
+        """Return the most recent state without fetching live sources or sending messages.
+
+        Returns:
+            Dashboard state with compact timeline items and source health.
+        """
+        if not request.username:
+            return error_response("请从已登录的管理面板打开。", status_code=403)
+        plugin = self.plugin
+        service = plugin.service
+        snapshot = service.last_snapshot or service.last_known_good_snapshot
+        outcome = service.last_refresh_outcome
+        warnings = []
+        history, pending = [], []
+        try:
+            logs = service.cache.load_state("report_delivery.json")
+            if not isinstance(logs.get("history", []), list) or not isinstance(
+                logs.get("pending", {}), dict
+            ):
+                raise ValueError("Invalid delivery history")
+            history = [
+                row for row in logs.get("history", [])[-150:] if isinstance(row, dict)
+            ]
+            pending = list(logs.get("pending", {}))
+        except (OSError, ValueError):
+            warnings.append("投递记录无法读取。")
+        changes, links = [], {}
+        try:
+            calendar = service.cache.load_state("calendar_changes.json")
+            if not isinstance(calendar.get("changes", []), list) or not isinstance(
+                calendar.get("announcements", {}), dict
+            ):
+                raise ValueError("Invalid change history")
+            changes = [
+                row
+                for row in reversed(calendar.get("changes", [])[-60:])
+                if isinstance(row, dict)
+            ]
+            links = {
+                key: url
+                for key, url in calendar.get("announcements", {}).items()
+                if isinstance(url, str) and OFFICIAL_LINK.fullmatch(url)
+            }
+        except (OSError, ValueError):
+            warnings.append("卡池变更和公告记录无法读取。")
+        timeline = []
+        if snapshot:
+            links.update(
+                announcement_links(
+                    snapshot, service.cache.load("official_posts.json") or []
+                )
+            )
+            for item in [
+                *snapshot.events,
+                *snapshot.long_term_events,
+                *snapshot.gacha_pools,
+            ]:
+                timeline.append(
+                    {
+                        "id": item.id,
+                        "announcement": links.get(item.id, ""),
+                        "name": item.name,
+                        "kind": item.category,
+                        "type": item.item_type,
+                        "start": item.start,
+                        "end": item.end,
+                        "image": bool(item.detail_image or item.image),
+                        "six": item.six_star_up,
+                        "five": item.five_star_up,
+                        "four": item.four_star_up,
+                        "choices": item.selectable,
+                        "weighted": item.weighted_up,
+                    }
+                )
+        subscriptions = []
+        watches = []
+        try:
+            for sub in plugin.subscription_manager._load_all_subscriptions().values():
+                subscriptions.append(
+                    {
+                        "name": sub.item_name,
+                        "user": sub.user_id,
+                        "sid": sub.session_id,
+                        "stage": sub.stage,
+                        "at": sub.retry_at or sub.remind_at,
+                        "sent": sub.notified,
+                        "end": sub.end_time,
+                    }
+                )
+            for kind, manager in (
+                ("蹲池", plugin.operator_watch_manager),
+                ("进店", plugin.shop_watch_manager),
+            ):
+                for watch in manager._load().values():
+                    watches.append(
+                        {
+                            "name": watch["operator"],
+                            "sid": watch["session_id"],
+                            "user": watch["user_id"],
+                            "kind": kind,
+                        }
+                    )
+        except Exception:
+            warnings.append("部分订阅无法读取，请检查订阅文件及日志。")
+        states = (
+            outcome.source_states
+            if outcome.finished_at
+            else (snapshot.source_states if snapshot else [])
+        )
+        sources = [
+            {
+                "name": s.name,
+                "ok": s.ok,
+                "status": s.status,
+                "time": s.updated_at,
+                "message": re.sub(r"https?://\S+", "[链接已隐藏]", s.message)[:220],
+            }
+            for s in states
+        ]
+        settings = {
+            "theme": service.value("basic", "calendar_theme", "rhodes"),
+            "sections": service.report_sections(),
+        }
+        status = plugin.render_cache.status(
+            snapshot, plugin.image_manager._display_config()
+        )
+        status.pop("image", None)
+        return json_response(
+            {
+                "date": snapshot.calendar_date if snapshot else "",
+                "generated": snapshot.generated_at if snapshot else "",
+                "quality": outcome.quality
+                if outcome.finished_at
+                else "cached"
+                if snapshot
+                else "empty",
+                "sources": sources,
+                "requests": list(getattr(service.http, "history", [])),
+                "timeline": timeline,
+                "settings": settings,
+                "usage": self.usage,
+                "status": status,
+                "subscriptions": subscriptions,
+                "watches": watches,
+                "warning": " ".join(warnings),
+                "targets": config_strings(
+                    plugin._value("scheduled_report", "target_sid_list", [])
+                ),
+                "history": history,
+                "pending": pending,
+                "changes": changes,
+            }
+        )
+
+    async def action(self):
+        """Apply a validated report edit or perform one operator-requested task.
+
+        Returns:
+            A short success message, preview or downloadable iCalendar content.
+        """
+        if not request.username:
+            return error_response("请从已登录的管理面板打开。", status_code=403)
+        body = await request.json(default={})
+        if not isinstance(body, dict):
+            return error_response("请求格式错误", status_code=400)
+        plugin = self.plugin
+        service = plugin.service
+        action = body.get("action")
+        if self.lock.locked():
+            return error_response("有任务正在执行，请稍后重试。", status_code=409)
+        async with self.lock:
+            try:
+                if action == "save":
+                    sections = body.get("sections")
+                    theme = body.get("theme")
+                    if (
+                        not isinstance(sections, list)
+                        or not sections
+                        or any(
+                            not isinstance(s, str) or s not in REPORT_SECTIONS
+                            for s in sections
+                        )
+                        or len(set(sections)) != len(sections)
+                        or theme not in THEMES
+                    ):
+                        return error_response(
+                            "请选择有效主题及至少一个栏目。", status_code=400
+                        )
+                    if body.get("previous") != {
+                        "theme": service.value("basic", "calendar_theme", "rhodes"),
+                        "sections": service.report_sections(),
+                    }:
+                        return error_response(
+                            "配置已经变更，请重新读取后编辑。", status_code=409
+                        )
+                    before = plugin.config.get("basic", {})
+                    plugin.config["basic"] = {
+                        **before,
+                        "report_sections": list(sections),
+                        "calendar_theme": theme,
+                        "report_sections_migrated": True,
+                    }
+                    try:
+                        plugin.config.save_config()
+                    except Exception:
+                        plugin.config["basic"] = before
+                        raise
+                    message = "模板设置已保存，下次生成日历时生效。"
+                elif action == "retry":
+                    key = body.get("id")
+                    if (
+                        not isinstance(key, str)
+                        or not key
+                        or body.get("confirmed") is not True
+                    ):
+                        return error_response("请确认重试目标。", status_code=400)
+                    message = (
+                        "已发送。"
+                        if await plugin.retry_delivery(key)
+                        else "未发送，请检查目标、有效期和投递记录。"
+                    )
+                elif action == "usage":
+                    self.usage = await asyncio.to_thread(self.disk_usage)
+                    message = "已统计缓存。"
+                elif action == "help":
+                    await plugin._precache_help_images_after_reload()
+                    message = "已执行帮助图预热，请查看日志确认结果。"
+                elif action in ("refresh", "preview", "render", "ics"):
+                    snapshot, outcome = await service.snapshot_with_outcome(
+                        force=action == "refresh"
+                    )
+                    if action != "refresh" and outcome.quality == "failed":
+                        return error_response(
+                            "暂无可用快照，请先刷新数据。", status_code=503
+                        )
+                    if action == "ics":
+                        return json_response(
+                            {
+                                "content": export_ics(snapshot),
+                                "date": snapshot.calendar_date,
+                                "quality": outcome.quality,
+                            }
+                        )
+                    if action in ("preview", "render"):
+                        (
+                            image,
+                            state,
+                            manifest,
+                        ) = await plugin.image_manager.get_calendar_image(
+                            snapshot,
+                            plugin.image_manager._display_config(),
+                            use_cache=action == "preview",
+                        )
+                        size_limit = 24 * 1024 * 1024
+                        if isinstance(image, bytes):
+                            payload = image
+                        else:
+                            path = Path(image)
+                            if path.stat().st_size > size_limit:
+                                return error_response(
+                                    "图片超过 24 MB，请降低渲染倍率。", status_code=413
+                                )
+                            payload = await asyncio.to_thread(path.read_bytes)
+                        if len(payload) > size_limit:
+                            return error_response(
+                                "图片超过 24 MB，请降低渲染倍率。", status_code=413
+                            )
+                        return json_response(
+                            {
+                                "image": base64.b64encode(payload).decode("ascii"),
+                                "type": "image/png"
+                                if payload.startswith(b"\x89PNG")
+                                else "image/jpeg",
+                                "state": state,
+                                "quality": outcome.quality,
+                                "time": (manifest or {}).get(
+                                    "snapshot_generated_at", snapshot.generated_at
+                                ),
+                            }
+                        )
+                    message = (
+                        "日历刷新完成。"
+                        if outcome.quality == "fresh"
+                        else "刷新未完整成功，请查看数据源状态。"
+                    )
+                else:
+                    return error_response("不支持的操作。", status_code=400)
+            except Exception as exc:
+                service.logger.warning(
+                    "Calendar dashboard action failed: %s", action, exc_info=True
+                )
+                return error_response(
+                    f"操作未完成（{type(exc).__name__}），请查看日志。", status_code=500
+                )
+            return json_response({"message": message})

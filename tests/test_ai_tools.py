@@ -140,3 +140,40 @@ def test_previous_full_default_tool_list_gets_new_image_tool(ai_tools, tmp_path)
     subset = ["ark_calendar_today", "ark_calendar_recruitment"]
     names = {tool.name for tool in ai_tools.build_ai_tools(_plugin(tmp_path, enabled_tools=subset)).tools}
     assert names == set(subset)
+
+
+def test_fallback_and_filtering_before_result_cap(ai_tools, tmp_path):
+    from unittest.mock import AsyncMock
+    from core.models import CalendarSnapshot, RefreshOutcome, SourceState, TimelineItem
+
+    now = "2026-12-12T10:00:00+08:00"
+    end = "2026-12-19T10:00:00+08:00"
+    plugin = _plugin(tmp_path)
+    snapshot = CalendarSnapshot(
+        now,
+        now[:10],
+        now,
+        end,
+        source_states=[SourceState("source")],
+        events=[
+            TimelineItem(str(i), f"event-{i}", "event", "event", now, end)
+            for i in range(31)
+        ],
+    )
+    outcome = RefreshOutcome(
+        quality="fallback",
+        used_cache=True,
+        source_states=[SourceState("source", ok=False, status="failed")],
+    )
+    plugin.service.snapshot_with_outcome = AsyncMock(return_value=(snapshot, outcome))
+    tools = ai_tools.build_ai_tools(plugin)
+    for name in ("today", "events", "status"):
+        args = {"query": "event-30", "limit": 1} if name == "events" else {}
+        result = json.loads(
+            asyncio.run(tools.get("ark_calendar_" + name).handler(None, **args))
+        )
+        assert result["quality"] == "fallback" and result["used_cache"]
+        if name == "events":
+            assert [item["name"] for item in result["items"]] == ["event-30"]
+        if name == "status":
+            assert result["sources"][0]["ok"] is False

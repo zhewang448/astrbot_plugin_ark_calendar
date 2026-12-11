@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>罗德岛行动终端</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="terrain" aria-hidden="true">
+          <svg viewBox="0 0 720 128" preserveAspectRatio="none">
+            <g fill="none" stroke="currentColor" stroke-width="1">
+              <path
+                d="M 0 94 C 156 100 154 -50 278 40 S 410 134 498 37 S 607 18 720 72"
+              />
+              <path
+                d="M 0 97 C 156 95 154 -44 278 45 S 410 128 498 39 S 607 23 720 69"
+              />
+              <path
+                d="M 0 100 C 156 90 154 -38 278 50 S 410 122 498 41 S 607 28 720 66"
+              />
+              <path
+                d="M 0 103 C 156 85 154 -32 278 55 S 410 116 498 43 S 607 33 720 63"
+              />
+              <path
+                d="M 0 106 C 156 80 154 -26 278 60 S 410 110 498 45 S 607 38 720 60"
+              />
+              <path
+                d="M 0 109 C 156 75 154 -20 278 65 S 410 104 498 47 S 607 43 720 57"
+              />
+              <path
+                d="M 0 112 C 156 70 154 -14 278 70 S 410 98 498 49 S 607 48 720 54"
+              />
+              <path
+                d="M 0 115 C 156 65 154 -8 278 75 S 410 92 498 51 S 607 53 720 51"
+              />
+              <path
+                d="M 0 118 C 156 60 154 -2 278 80 S 410 86 498 53 S 607 58 720 48"
+              />
+              <path
+                d="M 0 121 C 156 55 154 4 278 85 S 410 80 498 55 S 607 63 720 45"
+              />
+              <path
+                d="M 0 124 C 156 50 154 10 278 90 S 410 74 498 57 S 607 68 720 42"
+              />
+              <path
+                d="M 0 127 C 156 45 154 16 278 95 S 410 68 498 59 S 607 73 720 39"
+              />
+              <path
+                d="M 0 130 C 156 40 154 22 278 100 S 410 62 498 61 S 607 78 720 36"
+              />
+              <path
+                d="M 0 133 C 156 35 154 28 278 105 S 410 56 498 63 S 607 83 720 33"
+              />
+              <path
+                d="M 0 136 C 156 30 154 34 278 110 S 410 50 498 65 S 607 88 720 30"
+              />
+              <path
+                d="M 0 139 C 156 25 154 40 278 115 S 410 44 498 67 S 607 93 720 27"
+              />
+              <path
+                d="M 0 142 C 156 20 154 46 278 120 S 410 38 498 69 S 607 98 720 24"
+              />
+              <path
+                d="M 0 145 C 156 15 154 52 278 125 S 410 32 498 71 S 607 103 720 21"
+              />
+            </g>
+            <g class="signal">
+              <circle cx="498" cy="53" r="4" fill="currentColor" />
+              <circle
+                class="echo"
+                cx="498"
+                cy="53"
+                r="15"
+                fill="none"
+                stroke="currentColor"
+              />
+            </g>
+          </svg>
+        </div>
+        <div class="label">
+          <svg class="beacon" viewBox="0 0 44 44" aria-hidden="true">
+            <circle
+              cx="22"
+              cy="22"
+              r="18"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-dasharray="45 6 15 6"
+            />
+            <path fill="currentColor" d="M11 30L22 10l11 20h-5l-6-12-6 12z" />
+            <circle fill="currentColor" cx="22" cy="28" r="3" />
+          </svg>
+          <div>
+            <small class="callsign">RHODES ISLAND　/　OPERATIONS</small>
+            <h1>罗德岛行动终端</h1>
+            <p id="stamp">正在读取本机快照…</p>
+          </div>
+        </div>
+        <div class="actions">
+          <time id="clock" aria-label="北京时间"></time
+          ><button data-act="reload">读取状态</button
+          ><button data-act="refresh" class="primary">刷新数据</button>
+        </div>
+      </header>
+      <nav aria-label="管理功能">
+        <button data-view="home">行动日程</button
+        ><button data-view="sources">数据源</button
+        ><button data-view="subscriptions">订阅</button
+        ><button data-view="push">推送</button
+        ><button data-view="settings">日报模板</button
+        ><button data-view="cache">缓存</button>
+      </nav>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="content"></section>
+    </main>
+    <dialog id="dialog">
+      <h2></h2>
+      <div id="details"></div>
+      <form method="dialog" class="actions">
+        <button id="cancel" value="cancel" autofocus>取消</button
+        ><button class="primary" value="ok" id="confirm">确认</button>
+      </form>
+    </dialog>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

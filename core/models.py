@@ -67,6 +67,23 @@ class TimelineItem:
     weighted_up: list[str] = field(default_factory=list)
     exchange_end: str = ""
     is_long_term: bool = False
+    five_star_up: list[str] = field(default_factory=list)
+    four_star_up: list[str] = field(default_factory=list)
+    selectable: list[str] = field(default_factory=list)
+
+    @property
+    def up_names(self) -> tuple[str, ...]:
+        """Return unique rate-ups without counting optional picks."""
+        return tuple(
+            dict.fromkeys(
+                (
+                    *self.six_star_up,
+                    *self.five_star_up,
+                    *self.four_star_up,
+                    *self.weighted_up,
+                )
+            )
+        )
 
 
 @dataclass(slots=True)

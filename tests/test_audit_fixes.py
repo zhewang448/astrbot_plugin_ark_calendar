@@ -676,7 +676,7 @@ def test_help_signature_covers_every_registered_command():
     specs = set(re.findall(r"^([A-Z_]+_COMMAND) = CommandSpec\(", main, re.MULTILINE))
     listed = set()
     for group in ("SUBSCRIPTION_COMMANDS", "USER_COMMANDS", "ADMIN_COMMANDS"):
-        body = re.search(rf"^{group} = \((.*)\)$", main, re.MULTILINE).group(1)
+        body = re.search(rf"^{group} = \((.*?)\)$", main, re.MULTILINE | re.DOTALL).group(1)
         listed |= set(re.findall(r"[A-Z_]+_COMMAND\b", body))
     # 每个 CommandSpec 都要出现在帮助分组里，避免新增指令只注册处理器却没进帮助。
     assert specs == listed

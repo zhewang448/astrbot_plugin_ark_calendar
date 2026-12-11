@@ -271,7 +271,7 @@ class BilibiliDynamicSource:
         if isinstance(dynamics, dict) and len(dynamics) > self.MAX_STATE_ITEMS:
             # 保留最新状态；插入顺序由首次观察动态的时间决定。
             state["dynamics"] = dict(list(dynamics.items())[-self.MAX_STATE_ITEMS:])
-        self.cache.save("bilibili_dynamic_state.json", state)
+        self.cache.save_state("bilibili_dynamic_state.json", state)
 
     def load_state(self) -> dict:
         """加载动态状态缓存。
@@ -279,7 +279,11 @@ class BilibiliDynamicSource:
         Returns:
             状态字典，包含动态基线、上次推送开关状态和动态投递记录
         """
-        state = self.cache.load("bilibili_dynamic_state.json")
-        if not isinstance(state, dict):
-            return {"dynamics": {}}
+        state = self.cache.load_state("bilibili_dynamic_state.json")
+        records = state.get("dynamics", {})
+        if not isinstance(records, dict) or any(
+            not isinstance(row, dict) or not isinstance(row.get("targets", {}), dict)
+            for row in records.values()
+        ):
+            raise ValueError("Invalid Bilibili delivery history")
         return state

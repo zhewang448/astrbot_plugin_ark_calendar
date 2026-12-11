@@ -56,8 +56,20 @@ def timeline_item_data(item: TimelineItem | dict[str, Any]) -> dict[str, Any]:
     return {
         key: raw.get(key)
         for key in (
-            "id", "name", "category", "item_type", "start", "end", "detail",
-            "six_star_up", "weighted_up", "exchange_end", "is_long_term",
+            "id",
+            "name",
+            "category",
+            "item_type",
+            "start",
+            "end",
+            "detail",
+            "six_star_up",
+            "five_star_up",
+            "four_star_up",
+            "weighted_up",
+            "selectable",
+            "exchange_end",
+            "is_long_term",
         )
         if key in raw and raw.get(key) not in (None, "", [], {})
     }
@@ -81,7 +93,9 @@ def snapshot_data(
             "message": state.message,
             "used_cache": state.used_cache,
         }
-        for state in snapshot.source_states
+        for state in (
+            outcome.source_states if outcome is not None else snapshot.source_states
+        )
     ]
     result = {
         "schema_version": AI_CONTEXT_SCHEMA_VERSION,
@@ -89,21 +103,33 @@ def snapshot_data(
         "generated_at": snapshot.generated_at,
         "timeline_start": snapshot.timeline_start,
         "timeline_end": snapshot.timeline_end,
-        "refresh_quality": snapshot.refresh_quality,
+        "refresh_quality": outcome.quality
+        if outcome is not None
+        else snapshot.refresh_quality,
         "today_info": today,
-        "today_birthdays": [operator_data(item) for item in snapshot.today_birthdays[:max_items]],
+        "today_birthdays": [
+            operator_data(item) for item in snapshot.today_birthdays[:max_items]
+        ],
         "upcoming_birthdays": [
             {
                 "month": group.month,
                 "day": group.day,
-                "operators": [operator_data(item) for item in group.operators[:max_items]],
+                "operators": [
+                    operator_data(item) for item in group.operators[:max_items]
+                ],
             }
             for group in snapshot.upcoming_birthdays[:max_items]
         ],
-        "recent_operators": [operator_data(item) for item in snapshot.recent_operators[:max_items]],
+        "recent_operators": [
+            operator_data(item) for item in snapshot.recent_operators[:max_items]
+        ],
         "events": [timeline_item_data(item) for item in snapshot.events[:max_items]],
-        "gacha_pools": [timeline_item_data(item) for item in snapshot.gacha_pools[:max_items]],
-        "long_term_events": [timeline_item_data(item) for item in snapshot.long_term_events[:max_items]],
+        "gacha_pools": [
+            timeline_item_data(item) for item in snapshot.gacha_pools[:max_items]
+        ],
+        "long_term_events": [
+            timeline_item_data(item) for item in snapshot.long_term_events[:max_items]
+        ],
         "sources": sources,
     }
     if outcome is not None:

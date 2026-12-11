@@ -134,7 +134,11 @@ class BilibiliDynamicManager:
                 )
             return True
         except Exception:
-            logger.warning("B站动态状态初始化失败，不影响后续功能。", exc_info=True)
+            logger.warning("Bilibili baseline initialization failed", exc_info=True)
+            if self.notification_manager:
+                await self.notification_manager.notify(
+                    "B站动态基线建立失败，将在下次检查时重试。", "bilibili_state_failed"
+                )
             return False
 
     def _list_default_count(self) -> int:
@@ -418,7 +422,12 @@ class BilibiliDynamicManager:
                 return sent_count, failed_count
 
             except Exception:
-                logger.error("B站动态推送过程异常。", exc_info=True)
+                logger.exception("Bilibili notification failed")
+                if self.notification_manager:
+                    await self.notification_manager.notify(
+                        "B站动态检查失败，请核对动态记录及日志。",
+                        "bilibili_state_failed",
+                    )
                 return 0, 0
 
     async def force_push_recent(self, targets: list[str]) -> tuple[int, int]:
@@ -513,9 +522,17 @@ class BilibiliDynamicManager:
 
         link_text = f"查看完整动态：{link}" if link else ""
         components: list = []
-        if isinstance(rendered, (str, Path)) and Path(str(rendered)).is_file():
+        if (
+            isinstance(rendered, bytes)
+            or isinstance(rendered, (str, Path))
+            and Path(rendered).is_file()
+        ):
             # 链接与渲染图片处在同一条消息链中，阅读顺序固定为图片、链接。
-            components.append(Comp.Image.fromFileSystem(str(rendered)))
+            components.append(
+                Comp.Image.fromBytes(rendered)
+                if isinstance(rendered, bytes)
+                else Comp.Image.fromFileSystem(str(rendered))
+            )
             if link_text:
                 components.append(Comp.Plain(text=link_text))
         else:
@@ -654,8 +671,16 @@ class BilibiliDynamicManager:
         if self.renderer is not None:
             try:
                 rendered = await self.renderer.bilibili_dynamic_list(dynamics)
-                if isinstance(rendered, (str, Path)) and Path(str(rendered)).is_file():
-                    return [Comp.Image.fromFileSystem(str(rendered))]
+                if (
+                    isinstance(rendered, bytes)
+                    or isinstance(rendered, (str, Path))
+                    and Path(rendered).is_file()
+                ):
+                    return [
+                        Comp.Image.fromBytes(rendered)
+                        if isinstance(rendered, bytes)
+                        else Comp.Image.fromFileSystem(str(rendered))
+                    ]
             except Exception:
                 logger.warning("B站动态列表图片渲染失败，回退到文字版。", exc_info=True)
         lines = ["明日方舟官方B站动态", ""]

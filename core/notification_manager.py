@@ -29,6 +29,7 @@ class NotificationManager:
         self.context = context
         self.logger = logger
         self._notification_state_lock = asyncio.Lock()
+        self._last_storage_warning: dict[str, float] = {}
 
     def is_enabled(self) -> bool:
         return bool(self._value("enabled", False)) and bool(self._admin_sids())
@@ -49,6 +50,21 @@ class NotificationManager:
         """向管理员发送文本通知。"""
         if not self.is_enabled():
             return
+        if event in {
+            "watch_state_failed",
+            "bilibili_state_failed",
+            "report_retry_failed",
+            "subscription_state_failed",
+            "notification_state_failed",
+        }:
+            now = asyncio.get_running_loop().time()
+            cooldown = self._int_value("cooldown_minutes", 60, minimum=1, maximum=10080)
+            if (
+                now - self._last_storage_warning.get(event, -float("inf"))
+                < 60 * cooldown
+            ):
+                return
+            self._last_storage_warning[event] = now
         self.logger.warning(f"方舟日历管理员通知开始发送：{event}")
         succeeded, failed = await self._send_text(text)
         if succeeded:
@@ -65,10 +81,19 @@ class NotificationManager:
             return
         async with self._notification_state_lock:
             current = self._abnormal_states(outcome)
-            stored = self.cache.load("notification_state.json")
-            stored = stored if isinstance(stored, dict) else {}
-            active = stored.get("active", {}) if isinstance(stored.get("active", {}), dict) else {}
-            last_sent = stored.get("last_sent", {}) if isinstance(stored.get("last_sent", {}), dict) else {}
+            try:
+                stored = self.cache.load_state("notification_state.json")
+                active = stored.get("active", {})
+                last_sent = stored.get("last_sent", {})
+                if not isinstance(active, dict) or not isinstance(last_sent, dict):
+                    raise ValueError("Invalid notification history")
+            except (OSError, ValueError):
+                self.logger.exception("Cannot read notification history")
+                await self.notify(
+                    "告警状态读取失败，请检查 notification_state.json 文件。",
+                    "notification_state_failed",
+                )
+                return
             now = datetime.now(CN_TZ)
             cooldown = self._int_value("cooldown_minutes", 60, minimum=1, maximum=10080)
             alert_keys: list[str] = []
@@ -102,7 +127,9 @@ class NotificationManager:
                     f"触发来源：{origin}\n"
                     f"已恢复：{', '.join(recovered_names)}"
                 )
-            self.cache.save("notification_state.json", {"active": current, "last_sent": last_sent})
+            self.cache.save_state(
+                "notification_state.json", {"active": current, "last_sent": last_sent}
+            )
 
     def _abnormal_states(self, outcome) -> dict[str, dict[str, str]]:
         """只依据本次刷新结果判定异常，避免把并发任务的故障算到自己头上。"""

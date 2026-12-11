@@ -11,7 +11,12 @@ import astrbot.api.message_components as Comp
 from astrbot.api.event import MessageChain
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-from .ai_context import compact_json_data, operator_data, snapshot_data
+from .ai_context import (
+    compact_json_data,
+    operator_data,
+    snapshot_data,
+    timeline_item_data,
+)
 from .recruitment_calculator import RecruitmentCalculator
 from .subscription import drop_paired_shops, match_by_name
 
@@ -70,16 +75,43 @@ def build_ai_tools(plugin: Any) -> ToolSet:
     async def today(event):
         snapshot, outcome = await plugin.service.snapshot_with_outcome()
         data = snapshot_data(snapshot, outcome, max_items=max_items)
-        return _json({"calendar": data["calendar_date"], "today_info": data["today_info"], "birthdays": data["today_birthdays"], "quality": data["refresh_quality"]})
+        return _json(
+            {
+                "calendar": data["calendar_date"],
+                "today_info": data["today_info"],
+                "birthdays": data["today_birthdays"],
+                "quality": outcome.quality,
+                "used_cache": outcome.used_cache,
+                "as_of": snapshot.generated_at,
+            }
+        )
 
     async def events(event, query: str = "", limit: int = 20):
         snapshot, outcome = await plugin.service.snapshot_with_outcome()
-        data = snapshot_data(snapshot, outcome, max_items=max_items)
         needle = str(query or "").strip().casefold()
-        items = data["events"] + data["gacha_pools"] + data["long_term_events"]
-        if needle:
-            items = [item for item in items if needle in str(item.get("name", "")).casefold() or needle in str(item.get("detail", "")).casefold()]
-        return _json({"items": items[: max(1, min(int(limit), max_items))], "quality": data["refresh_quality"], "as_of": data["generated_at"]})
+        items = []
+        for item in (
+            *snapshot.events,
+            *snapshot.gacha_pools,
+            *snapshot.long_term_events,
+        ):
+            if (
+                needle
+                and needle not in item.name.casefold()
+                and needle not in item.detail.casefold()
+            ):
+                continue
+            items.append(timeline_item_data(item))
+            if len(items) >= max(1, min(int(limit), max_items)):
+                break
+        return _json(
+            {
+                "items": items,
+                "quality": outcome.quality,
+                "used_cache": outcome.used_cache,
+                "as_of": snapshot.generated_at,
+            }
+        )
 
     async def birthday(event, name: str):
         operator, candidates = await plugin.service.find_operator(name)
@@ -125,10 +157,26 @@ def build_ai_tools(plugin: Any) -> ToolSet:
         except Exception:
             plugin.service.logger.warning("AI 公招结果图渲染失败，改为返回文字结果。", exc_info=True)
             rendered = None
-        if not (isinstance(rendered, (str, Path)) and Path(str(rendered)).is_file()):
-            return _json({"image_sent": False, "error": "render_failed", "valid_tags": valid, "results": summary})
+        if not (
+            isinstance(rendered, bytes)
+            or isinstance(rendered, (str, Path))
+            and Path(rendered).is_file()
+        ):
+            return _json(
+                {
+                    "image_sent": False,
+                    "error": "render_failed",
+                    "valid_tags": valid,
+                    "results": summary,
+                }
+            )
         # 直接发到当前会话后仍返回文字摘要：返回 None 会让宿主结束本轮 Agent，模型无法再补充说明。
-        await event.send(MessageChain([Comp.Image.fromFileSystem(str(rendered))]))
+        image = (
+            Comp.Image.fromBytes(rendered)
+            if isinstance(rendered, bytes)
+            else Comp.Image.fromFileSystem(str(rendered))
+        )
+        await event.send(MessageChain([image]))
         return _json({
             "image_sent": True,
             "valid_tags": valid,
@@ -221,14 +269,34 @@ def build_ai_tools(plugin: Any) -> ToolSet:
         user_id = str(event.message_obj.sender.user_id)
         session_id = event.unified_msg_origin
         records = plugin.subscription_manager.get_user_subscriptions(user_id, session_id)
-        return _json({"subscriptions": [
-            {"item_name": item.item_name, "item_type": item.item_type, "end_time": item.end_time, "remind_time": item.remind_time, "remind_at": item.remind_at, "notified": item.notified}
-            for item in records
-        ]})
+        return _json(
+            {
+                "subscriptions": [
+                    {
+                        "item_name": item.item_name,
+                        "item_type": item.item_type,
+                        "end_time": item.end_time,
+                        "remind_time": item.remind_time,
+                        "stage": item.stage,
+                        "remind_at": item.remind_at,
+                        "notified": item.notified,
+                    }
+                    for item in records
+                ]
+            }
+        )
 
     async def status(event):
         snapshot, outcome = await plugin.service.snapshot_with_outcome()
-        return _json({"quality": outcome.quality, "error": outcome.error, "used_cache": outcome.used_cache, "finished_at": outcome.finished_at, "sources": [asdict(item) for item in snapshot.source_states]})
+        return _json(
+            {
+                "quality": outcome.quality,
+                "error": outcome.error,
+                "used_cache": outcome.used_cache,
+                "finished_at": outcome.finished_at,
+                "sources": [asdict(item) for item in outcome.source_states],
+            }
+        )
 
     async def bilibili(event, limit: int = 10):
         if not plugin.bilibili_manager:

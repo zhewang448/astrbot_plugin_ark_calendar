@@ -3,3 +3,4 @@ beautifulsoup4
 APScheduler
 fonttools[woff]
 Pillow
+lxml>=4.9

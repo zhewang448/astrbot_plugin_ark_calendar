@@ -35,6 +35,42 @@ class JsonCache:
         except (OSError, ValueError):
             return None
 
+    def load_state(self, name: str) -> dict[str, Any]:
+        """Read durable state without treating an I/O failure as an empty file.
+
+        Args:
+            name: Local state filename.
+
+        Returns:
+            The stored mapping, or an empty mapping on first use.
+
+        Raises:
+            ValueError: The state is corrupt.
+            OSError: A required state file could not be read.
+        """
+        path = self.path(name)
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except FileNotFoundError:
+            if self.path(f"{name}.bak").exists():
+                raise ValueError(f"Missing state file with existing backup: {name}")
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid state mapping: {name}")
+        return data
+
+    def save_state(self, name: str, data: dict[str, Any]) -> None:
+        """Keep a recoverable previous generation before replacing durable state.
+
+        Args:
+            name: Local state filename.
+            data: Already validated state.
+        """
+        previous = self.load_state(name)
+        if previous:
+            self.save(f"{name}.bak", previous)
+        self.save(name, data)
+
     def save(self, name: str, data: Any) -> None:
         path = self.path(name)
         temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")

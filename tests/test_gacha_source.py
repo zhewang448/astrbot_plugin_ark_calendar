@@ -340,3 +340,9 @@ def test_other_placeholder_pools_are_not_confirmed_by_choices(pool_type):
 
     assert pool["name"] == "未知卡池"
     assert pool["unpublished"] is True
+
+
+def test_specified_six_choices_resolve_character_names_without_normal_up():
+    pool = _load_specified_six_pool(_specified_six_pool())
+    assert pool["selectable"] == [f"角色{i}" for i in range(10)]
+    assert not any(pool[key] for key in ("six", "five", "four", "weighted"))

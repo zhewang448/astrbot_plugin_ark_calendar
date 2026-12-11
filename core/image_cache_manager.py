@@ -8,7 +8,7 @@ from typing import Any
 
 from .keyed_lock import KeyedLocks
 
-CalendarImageResult = tuple["Path | str", str, "dict[str, Any] | None"]
+CalendarImageResult = tuple["Path | str | bytes", str, "dict[str, Any] | None"]
 
 
 class CalendarImageManager:
@@ -54,6 +54,7 @@ class CalendarImageManager:
         return {
             "timeline_days": self.service.timeline_days(),
             "template_hash": self.renderer.template_hash,
+            "calendar_theme": config_value(self.config, "basic", "calendar_theme", "rhodes"),
             "render_image_type": self._value("render_image_type", "png"),
             "render_device_scale_factor_level": self._value("render_device_scale_factor_level", "high"),
             "report_sections": self.service.report_sections(),

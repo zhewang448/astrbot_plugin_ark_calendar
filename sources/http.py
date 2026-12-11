@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections import deque
 import ipaddress
 import json
 import random
@@ -69,6 +71,7 @@ class HttpClient:
         self.session = session
         self.retries = max(0, retries)
         self.proxy = proxy.strip()
+        self.history = deque(maxlen=256)
 
     async def text(self, url: str, **kwargs: Any) -> str:
         return await self._request(url, False, **kwargs)
@@ -77,6 +80,32 @@ class HttpClient:
         return await self._request(url, True, **kwargs)
 
     async def _request(self, url: str, as_json: bool, **kwargs: Any) -> Any:
+        started = time.monotonic()
+        status = "ok"
+        try:
+            return await self._send(url, as_json, **kwargs)
+        except BaseException as exc:
+            status = type(exc).__name__
+            raise
+        finally:
+            try:
+                host = urlsplit(url).hostname
+            except (TypeError, ValueError):
+                host = None
+            self.history.append({"time":datetime.now(timezone.utc).isoformat(), "host":host or "unknown",
+                                 "ms":round((time.monotonic()-started)*1000), "status":status})
+
+    async def _send(self, url: str, as_json: bool, **kwargs: Any) -> Any:
+        """Execute one validated request including its retry budget.
+
+        Args:
+            url: Remote resource URL.
+            as_json: Decode JSON when true.
+            **kwargs: Optional HTTP request settings.
+
+        Returns:
+            The decoded response.
+        """
         self._validate_url(url)
         error: Exception | None = None
         request_kwargs = dict(kwargs)

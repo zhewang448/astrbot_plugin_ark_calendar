@@ -66,7 +66,7 @@ class CalendarService:
     # 仍然能读到该属性。
     plugin_version = "dev"
 
-    SNAPSHOT_SCHEMA_VERSION = 6
+    SNAPSHOT_SCHEMA_VERSION = 7
     SOURCE_CACHE_SCHEMA_VERSION = 1
     CRITICAL_SOURCE_NAMES = frozenset({
         "anything-ics / 生日",
@@ -111,6 +111,7 @@ class CalendarService:
         self.last_snapshot: CalendarSnapshot | None = None
         self.last_known_good_snapshot: CalendarSnapshot | None = None
         self.last_refresh_outcome = RefreshOutcome()
+        self.on_snapshot = None
 
     async def initialize(self) -> None:
         timeout_seconds = self.int_value(
@@ -536,6 +537,8 @@ class CalendarService:
                     f"方舟日历数据刷新完成（{quality}），耗时 {time.monotonic() - started:.2f} 秒。"
                 )
                 self.last_refresh_outcome = outcome
+                if quality != "failed" and getattr(self, "on_snapshot", None):
+                    self.on_snapshot(result)
                 return result, outcome
             except Exception as exc:
                 outcome = RefreshOutcome(
@@ -963,6 +966,20 @@ class CalendarService:
             raise
 
     async def cache_bilibili_gacha_banners(self, dynamics: list[dict]) -> None:
+        if dynamics:
+            self.cache.save(
+                "official_posts.json",
+                [
+                    {
+                        "text": f"{row.get('title', '')} {row.get('description_text', '')}"[
+                            :3500
+                        ],
+                        "link": str(row.get("link") or ""),
+                    }
+                    for row in dynamics[:20]
+                    if row.get("dynamic_type") != "repost"
+                ],
+            )
         if self.assets:
             count = await self.bilibili_banners.capture(dynamics, self.assets)
             if count:
@@ -997,7 +1014,11 @@ class CalendarService:
             detail_images = [""] * len(pools_raw)
         up_lists: list[tuple[list[str], list[str]]] = []
         for pool in pools_raw:
-            cached = previous.get(pool.get("id", ""))
+            cached = (
+                previous.get(pool.get("id", ""))
+                if not pool.get("has_up_data")
+                else None
+            )
             up_lists.append((
                 list(pool.get("six", [])) or (list(cached.six_star_up) if cached else []),
                 list(pool.get("weighted", [])) or (list(cached.weighted_up) if cached else []),
@@ -1024,19 +1045,32 @@ class CalendarService:
                     ),
                 ))
                 images = [item for item in images if item]
-            result.append(TimelineItem(
-                id=pool.get("id", ""),
-                name=display_name,
-                category="gacha",
-                item_type=item_type,
-                start=pool["start"].isoformat(),
-                end=pool["end"].isoformat(),
-                image=image,
-                detail_image=detail_image,
-                images=images,
-                six_star_up=six,
-                weighted_up=weighted,
-            ))
+            cached = (
+                previous.get(pool.get("id", ""))
+                if not pool.get("has_up_data")
+                else None
+            )
+            result.append(
+                TimelineItem(
+                    id=pool.get("id", ""),
+                    name=display_name,
+                    category="gacha",
+                    item_type=item_type,
+                    start=pool["start"].isoformat(),
+                    end=pool["end"].isoformat(),
+                    image=image,
+                    detail_image=detail_image,
+                    images=images,
+                    six_star_up=six,
+                    weighted_up=weighted,
+                    five_star_up=list(pool.get("five", []))
+                    or (list(cached.five_star_up) if cached else []),
+                    four_star_up=list(pool.get("four", []))
+                    or (list(cached.four_star_up) if cached else []),
+                    selectable=list(pool.get("selectable", []))
+                    or (list(cached.selectable) if cached else []),
+                )
+            )
         return result
 
     async def _operator_from_record(

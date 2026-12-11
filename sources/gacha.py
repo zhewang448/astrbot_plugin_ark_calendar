@@ -40,6 +40,19 @@ class GachaSource:
         # 角色表只用于把 UP 名单里的 charId 换成名字；缓存已覆盖这些 charId 时不回源。
         server_value = results[labels[2]]
         required_ids = self._up_char_ids(server_value) if self._valid_server_data(server_value) else set()
+        if self._valid_torappu_data(results[labels[0]]):
+            for client in results[labels[0]]["gachaPoolClient"]:
+                if (
+                    isinstance(client, dict)
+                    and client.get("gachaRuleType") == "GACHAWITHSPECIFIED6"
+                ):
+                    meta = client.get("dynMeta")
+                    if isinstance(meta, dict) and isinstance(
+                        meta.get("charIdList"), list
+                    ):
+                        required_ids.update(
+                            char for char in meta["charIdList"] if isinstance(char, str)
+                        )
         characters, character_error = await self.game_data.characters(required_ids, minimum=100)
         results[labels[3]] = character_error if character_error is not None and not characters else characters
         validators = dict(zip(labels, (
@@ -128,10 +141,30 @@ class GachaSource:
             if pool_type == "BACKFLOW":
                 continue
             server = server_map.get(pool_id, {})
-            six, weighted = self._up_names(server, character_table)
+            six, five, four, weighted = self._up_names(server, character_table)
+            selectable = []
+            meta = raw_pool.get("dynMeta")
+            if (
+                pool_type == "GACHAWITHSPECIFIED6"
+                and isinstance(meta, dict)
+                and isinstance(meta.get("charIdList"), list)
+            ):
+                selectable = list(
+                    dict.fromkeys(
+                        name
+                        for char in meta["charIdList"]
+                        if isinstance(char, str)
+                        and (name := character_table.get(char, {}).get("name"))
+                    )
+                )
             pool_name = legacy.get("name") or raw_pool.get("gachaPoolName", "")
             match = self._match_overview(pool_start, pool_end, overview, pool_name)
-            if match and match.get("six"):
+            if (
+                match
+                and match.get("six")
+                and not six
+                and pool_type != "GACHAWITHSPECIFIED6"
+            ):
                 six = match["six"]
             # ArknightsGachaData 维护了带期数的正式名称（例如“中坚甄选-第一十四期”）。
             # PRTS 的卡池一览名称有时会被压缩成“甄选14”“联合行动23”等短名，
@@ -163,17 +196,25 @@ class GachaSource:
             unpublished = self._is_placeholder_name(display_name)
             if unpublished:
                 display_name = "未知卡池"
-            result.append({
-                "id": pool_id or "",
-                "name": display_name,
-                "type": pool_type,
-                "start": pool_start,
-                "end": pool_end,
-                "six": six,
-                "weighted": weighted,
-                "image": match.get("image", "") if match else "",
-                "unpublished": unpublished,
-            })
+            result.append(
+                {
+                    "id": pool_id or "",
+                    "name": display_name,
+                    "type": pool_type,
+                    "start": pool_start,
+                    "end": pool_end,
+                    "six": six,
+                    "five": five,
+                    "four": four,
+                    "weighted": weighted,
+                    "selectable": selectable,
+                    "has_up_data": bool(
+                        server and character_table and character_error is None
+                    ),
+                    "image": match.get("image", "") if match else "",
+                    "unpublished": unpublished,
+                }
+            )
         return sorted(result, key=lambda item: (item["start"], item["end"]))
 
     @staticmethod
@@ -286,33 +327,59 @@ class GachaSource:
             detail = detail.get("detailInfo", {}) if isinstance(detail, dict) else {}
             if not isinstance(detail, dict):
                 continue
-            groups = [*((detail.get("upCharInfo") or {}).get("perCharList", []) or []), *(detail.get("weightUpCharInfoList", []) or [])]
+            up = detail.get("upCharInfo")
+            normal = up.get("perCharList") if isinstance(up, dict) else None
+            weighted = detail.get("weightUpCharInfoList")
+            groups = [
+                group
+                for batch in (normal, weighted)
+                if isinstance(batch, list)
+                for group in batch
+            ]
             for group in groups:
-                if isinstance(group, dict):
-                    ids.update(str(char_id) for char_id in group.get("charIdList", []) or [])
+                if isinstance(group, dict) and isinstance(
+                    group.get("charIdList"), list
+                ):
+                    ids.update(
+                        char_id
+                        for char_id in group["charIdList"]
+                        if isinstance(char_id, str)
+                    )
         return ids
 
     @staticmethod
-    def _up_names(server: dict, characters: dict) -> tuple[list[str], list[str]]:
-        detail = server.get("gachaPoolDetail", {}).get("detailInfo", {}) if isinstance(server, dict) else {}
-        up = detail.get("upCharInfo", {}).get("perCharList", []) or []
-        six: list[str] = []
-        for group in up:
-            if not isinstance(group, dict) or group.get("rarityRank") != 5:
-                continue
-            for char_id in group.get("charIdList", []) or []:
-                name = characters.get(char_id, {}).get("name")
-                if name:
-                    six.append(name)
+    def _up_names(
+        server: dict, characters: dict
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        data = server.get("gachaPoolDetail")
+        detail = data.get("detailInfo") if isinstance(data, dict) else None
+        if not isinstance(detail, dict):
+            return [], [], [], []
+        up = detail.get("upCharInfo")
+        ranks: dict[int, list[str]] = {5: [], 4: [], 3: []}
         weighted: list[str] = []
-        for group in detail.get("weightUpCharInfoList", []) or []:
-            if not isinstance(group, dict):
+        normal = up.get("perCharList") if isinstance(up, dict) else None
+        for groups, is_weighted in (
+            (normal, False),
+            (detail.get("weightUpCharInfoList"), True),
+        ):
+            if not isinstance(groups, list):
                 continue
-            for char_id in group.get("charIdList", []) or []:
-                name = characters.get(char_id, {}).get("name")
-                if name:
-                    weighted.append(name)
-        return list(dict.fromkeys(six)), list(dict.fromkeys(weighted))
+            for group in groups:
+                if not isinstance(group, dict) or not isinstance(
+                    group.get("charIdList"), list
+                ):
+                    continue
+                rank = group.get("rarityRank")
+                if not is_weighted and (not isinstance(rank, int) or rank not in ranks):
+                    continue
+                names = weighted if is_weighted else ranks[rank]
+                for char_id in group["charIdList"]:
+                    char = characters.get(char_id) if isinstance(char_id, str) else None
+                    name = char.get("name") if isinstance(char, dict) else None
+                    if isinstance(name, str) and name and name not in names:
+                        names.append(name)
+        return ranks[5], ranks[4], ranks[3], weighted
 
     @staticmethod
     def label(pool_type: str, pool_name: str = "", unpublished: bool = False) -> str:
