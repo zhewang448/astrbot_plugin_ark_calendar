@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>罗德岛行动终端</title>
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./theme.css" />
   </head>
   <body>
     <main>
@@ -101,8 +102,10 @@
           </div>
         </div>
         <div class="actions">
+          <div id="appearance" data-initial="dark"></div>
           <time id="clock" aria-label="北京时间"></time
-          ><button data-act="reload">读取状态</button
+          ><button aria-label="读取状态" title="读取状态" data-act="reload">
+            读取状态</button
           ><button data-act="refresh" class="primary">刷新数据</button>
         </div>
       </header>
@@ -125,6 +128,7 @@
         ><button class="primary" value="ok" id="confirm">确认</button>
       </form>
     </dialog>
+    <script type="module" src="./theme.js"></script>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

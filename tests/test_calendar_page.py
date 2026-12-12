@@ -106,6 +106,8 @@ def test_routes_and_unauthenticated_access(page):
     assert [(call.args[0], call.args[2]) for call in registrations] == [
         ("/astrbot_plugin_ark_calendar/page/overview", ["GET"]),
         ("/astrbot_plugin_ark_calendar/page/action", ["POST"]),
+        ("/astrbot_plugin_ark_calendar/page/appearance", ["GET"]),
+        ("/astrbot_plugin_ark_calendar/page/appearance", ["POST"]),
     ]
     page.request.username = None
     assert asyncio.run(page.overview())["status"] == 403
@@ -265,3 +267,28 @@ def test_calendar_template_theme_and_roster(tmp_path, theme):
     html = asyncio.run(renderer.calendar(snapshot))
     assert f'<body class="{theme}">' in html
     assert all(name in html for name in ("能天使", "蓝毒", "桃金娘", "星极"))
+
+
+def test_appearance_defaults_dark_and_keeps_explicit_auto(page):
+    request = page.request
+    request.method = "GET"
+    assert asyncio.run(page.appearance()) == {"mode": "dark"}
+    request.username = None
+    assert asyncio.run(page.appearance())["status"] == 403
+    request.method = "POST"
+    assert asyncio.run(page.appearance())["status"] == 403
+    request.json.assert_not_called()
+    request.username = "admin"
+    for mode in ("dark", "light", "auto"):
+        request.json.return_value = {"mode": mode}
+        assert asyncio.run(page.appearance()) == {"mode": mode}
+    for payload in ({"mode": "system"}, {"mode": []}, None, []):
+        request.json.return_value = payload
+        assert asyncio.run(page.appearance())["status"] == 400
+    request.method = "GET"
+    request.username = "../other"
+    assert asyncio.run(page.appearance()) == {"mode": "dark"}
+    request.username = "admin"
+    fresh = type(page)(page.plugin)
+    assert asyncio.run(fresh.appearance()) == {"mode": "auto"}
+    page.plugin.config.save_config.assert_not_called()

@@ -19,10 +19,6 @@ const empty = (t) => '<div class="empty">' + esc(t) + "</div>";
 let view = "home",
   data,
   busy = false;
-document.documentElement.dataset.theme =
-  document.documentElement.dataset.theme ||
-  new URLSearchParams(location.search).get("theme") ||
-  (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 const post = (action, params = {}) =>
   bridge.apiPost("page/action", { action, ...params });
 function notify(t = "", fail = false) {
@@ -75,7 +71,10 @@ function reveal() {
     .forEach((b) =>
       b.setAttribute("aria-current", String(b.dataset.view === view)),
     );
-  if (!matchMedia("(prefers-reduced-motion: reduce)").matches)
+  if (
+    !document.body.classList.contains("quiet") &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
     $("#content").animate(
       [
         { opacity: 0.3, transform: "translateY(7px)", filter: "blur(2px)" },
@@ -121,6 +120,34 @@ function tick() {
   const t = new Date(Date.now() + cn);
   $("#clock").textContent = t.toISOString().slice(11, 19);
   const timeline = $(".timeline");
+  if (
+    timeline &&
+    view === "home" &&
+    data &&
+    !busy &&
+    (renderedDay !== now() || t.getUTCSeconds() === 0)
+  ) {
+    const focus = document.activeElement;
+    if (!$("#dialog").open) {
+      const restore = $("#content").contains(focus) && focus.dataset.act;
+      document.body.classList.add("quiet");
+      render();
+      if (restore) {
+        const replacement = [
+          ...document.querySelectorAll("#content [data-act]"),
+        ].find(
+          (button) =>
+            button.dataset.act === restore &&
+            button.dataset.id === focus.dataset.id &&
+            button.className === focus.className,
+        );
+        replacement?.focus({ preventScroll: true });
+      }
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => document.body.classList.remove("quiet")),
+      );
+    }
+  }
   if (timeline)
     timeline.style.setProperty(
       "--cursor",
@@ -145,7 +172,8 @@ const action = (act, text, id = "", cls = "") =>
   '" data-id="' +
   esc(id) +
   '">' +
-  esc(text) +
+  icon(act) +
+  (act === "prev" || act === "next" ? "" : esc(text)) +
   "</button>";
 const section = (title, tools, rows, placeholder) =>
   '<section class="sheet"><div class="bar"><h2>' +
@@ -155,97 +183,116 @@ const section = (title, tools, rows, placeholder) =>
   "</div></div>" +
   (rows || empty(placeholder)) +
   "</section>";
-let offset = -1,
-  draft = null;
+const paths = {
+  home: "M3 4h18v16H3zM3 9h18M8 2v4m8-4v4M7 13h5m-2 3h7",
+  sources:
+    "M3 6a9 3.5 0 1 0 18 0a9 3.5 0 1 0-18 0v12a9 3.5 0 0 0 18 0V6M3 12a9 3.5 0 0 0 18 0",
+  subscriptions: "M5 15V9a7 7 0 0 1 14 0v6l2 3H3zM10 21h4",
+  push: "M3 10L21 3l-6 18-4-8zM11 13l10-10",
+  settings: "M3 4h18v16H3zM3 10h18M10 10v10",
+  cache: "M3 13l3-9h12l3 9v7H3zM3 13h18m-5 3.5h1",
+  reload: "M3 10h5v5H3zM3 3h18v18H3zM12 8h5m-5 4h5m-5 4h3",
+  refresh: "M21 4v6h-6M3 20v-6h6M4 9A9 9 0 0 1 21 10M3 14a9 9 0 0 0 17 1",
+  ics: "M12 3v12M7 10l5 5 5-5M4 15v5h16v-5",
+  preview: "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0",
+  prev: "M15 5l-7 7 7 7",
+  next: "M9 5l7 7-7 7",
+  pools:
+    "M12 2l3.5 6.5L22 12l-6.5 3.5L12 22l-3.5-6.5L2 12l6.5-3.5zM12 9v6M9 12h6",
+  events: "M4 21V4l8-1 8 3v11l-8-3-8 1M12 3v11",
+};
+const icon = (id) =>
+  paths[id]
+    ? `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[id]}"/></svg>`
+    : "";
+document
+  .querySelectorAll("nav button,header [data-act]")
+  .forEach((b) =>
+    b.insertAdjacentHTML("afterbegin", icon(b.dataset.view || b.dataset.act)),
+  );
+let offset = -3,
+  draft = null,
+  category = "all",
+  renderedDay;
 tick();
 function schedule() {
-  const start = now() + offset * DAY,
+  const current = Date.now(),
+    start = now() + offset * DAY,
     end = start + 14 * DAY;
-  const cursor = ((Date.now() - start) * 100) / (14 * DAY);
+  renderedDay = now();
   const items = data.timeline
     .map((item, i) => ({
       ...item,
       i,
       s: Date.parse(item.start),
       e: Date.parse(item.end),
+      group: item.kind === "gacha" ? "pools" : "events",
     }))
-    .filter((x) => x.s < end && x.e > start)
-    .sort((a, b) => a.e - b.e);
-  const axis = Array.from(
-    { length: 14 },
-    (_, i) =>
-      '<b class="' +
-      (i + offset === 0 ? "now" : "") +
-      '">' +
-      day(start + DAY * i).slice(-2) +
-      "</b>",
-  ).join("");
+    .filter((x) => x.s < end && x.e > start && x.s < x.e)
+    .sort(
+      (a, b) => Number(a.e <= current) - Number(b.e <= current) || a.e - b.e,
+    );
+  const axis = Array.from({ length: 14 }, (_, i) => {
+    const ms = start + i * DAY,
+      stamp = new Date(ms + cn),
+      weekday = stamp.getUTCDay();
+    const label =
+      stamp.getUTCDate() === 1
+        ? stamp.getUTCMonth() + 1 + "月"
+        : "日一二三四五六"[weekday];
+    return `<time class="${i + offset === 0 ? "now" : weekday === 6 || weekday === 0 ? "weekend" : ""}" title="${day(ms)} 周${"日一二三四五六"[weekday]}"><small>${i + offset === 0 ? "今" : label}</small><b>${day(ms).slice(-2)}</b></time>`;
+  }).join("");
   const rows = items
+    .filter((x) => category === "all" || x.group === category)
     .map((x, j) => {
       const left = Math.max(0, ((x.s - start) * 100) / (14 * DAY)),
         right = Math.min(100, ((x.e - start) * 100) / (14 * DAY));
-      const text =
-        x.s - Date.now() > DAY
-          ? "距开启 " + Math.ceil((x.s - Date.now()) / DAY) + " 天"
-          : x.s > Date.now()
-            ? "距开启 " + Math.ceil((x.s - Date.now()) / 3600000) + " 小时"
-            : x.e <= Date.now()
-              ? "已结束"
-              : x.e - Date.now() < DAY
-                ? "剩余 " + Math.ceil((x.e - Date.now()) / 3600000) + " 小时"
-                : "剩余 " + Math.ceil((x.e - Date.now()) / DAY) + " 天";
-      return (
-        '<button class="trow ' +
-        (x.kind === "gacha" ? "pools" : "events") +
-        '" data-act="item" data-id="' +
-        x.i +
-        '"><div class="name"><b>' +
-        esc(x.name) +
-        "</b><small>" +
+      const upcoming = x.s > current,
+        done = x.e <= current;
+      const remain = (upcoming ? x.s : x.e) - current;
+      const pct = Math.floor(
+        100 * Math.min(1, Math.max(0, (current - x.s) / (x.e - x.s))),
+      );
+      const hours = Math.ceil(remain / 3600000);
+      const countdown =
+        hours >= 24
+          ? Math.floor(hours / 24) +
+            "天" +
+            (hours % 24 ? " " + (hours % 24) + "时" : "")
+          : hours > 1
+            ? hours + "小时"
+            : Math.ceil(remain / 60000) + "分钟";
+      const status = done ? "已结束" : upcoming ? "距开启" : "距结束";
+      const label =
+        (x.group === "pools" ? "寻访" : "活动") +
+        " · " +
         time(x.start).slice(5) +
         " — " +
-        time(x.end).slice(5) +
-        '</small><span class="brief">' +
-        esc(text) +
-        '</span></div><div class="plot"><div class="range" title="' +
-        esc(text) +
-        '" style="--start:' +
-        left +
-        "%;--duration:" +
-        Math.max(0.8, right - left) +
-        "%;--delay:" +
-        Math.min(16 * j, 260) +
-        'ms"><span>' +
-        esc(text) +
-        "</span></div></div></button>"
-      );
+        time(x.end).slice(5);
+      return `<button class="trow ${x.group} ${done ? "done" : upcoming ? "future" : "active"}" data-act="item" data-id="${x.i}" title="${esc(x.name)} · ${label} · ${status}${done ? "" : (upcoming ? "" : "剩 ") + countdown}" style="--delay:${Math.min(j * 24, 190)}ms">
+<span class="name"><b>${icon(x.group)}${esc(x.name)}</b><small>${label}</small></span>
+<span class="plot"><span class="range ${x.s < start ? "from" : ""} ${x.e > end ? "to" : ""}" style="--start:${left}%;--duration:${right - left}%;--elapsed:${Math.max(0, Math.min(100, ((current - Math.max(x.s, start)) * 100) / (Math.min(x.e, end) - Math.max(x.s, start))))}%"><i></i></span></span>
+<span class="remaining ${!upcoming && !done && remain < DAY ? "bad" : ""}"><small>${!upcoming && !done ? "已过 " + pct + "%" : status}</small><strong>${done ? "" : (upcoming ? "" : "剩 ") + countdown}</strong></span></button>`;
     })
     .join("");
+  const filters = [
+    ["all", "全部"],
+    ["events", "活动"],
+    ["pools", "寻访"],
+  ]
+    .map(
+      ([key, name]) =>
+        `<button class="${key}" data-act="filter" data-id="${key}" aria-pressed="${key === category}">${name} <small>${items.filter((x) => key === "all" || x.group === key).length}</small></button>`,
+    )
+    .join("");
   return (
-    '<section class="sheet"><div class="bar"><div class="navtime">' +
-    action("prev", "‹", "", "light") +
-    "<code>" +
-    day(start) +
-    " — " +
-    day(end - 1) +
-    "</code>" +
-    action("next", "›", "", "light") +
-    action("today", "今天") +
-    '</div><div class="actions">' +
-    action("ics", "导出 ICS") +
-    action("preview", "预览日历", "", "primary") +
-    '</div></div><div class="timeline" style="--cursor:' +
-    cursor +
-    '%"><div class="axis"><div class="name">北京时间</div><div class="days">' +
-    axis +
-    "</div></div>" +
-    (rows ||
-      empty(
-        data.generated
-          ? "这两周没有收录的日程。"
-          : "还没有快照，点击刷新数据获取日程。",
-      )) +
-    '</div><div class="line"><div class="kinds"><span class="events">活动</span><span class="pools">寻访</span></div><small>选择日程查看详情与 UP 名单</small></div></section>' +
+    `<section class="sheet schedule">
+<div class="bar"><div class="navtime">${action("prev", "‹", "", "light")}<strong>${day(start)} <span>—</span> ${day(end - 1)}</strong>${action("next", "›", "", "light")}${action("today", "今天")}</div>
+<div class="filters">${filters}</div><div class="actions">${action("ics", "导出 ICS")}${action("preview", "预览日历", "", "primary")}</div></div>
+<div class="timeline" style="--cursor:${((current - start) * 100) / (14 * DAY)}%;--today:${(-offset * 100) / 14}%">
+<div class="axis"><span>行动 / 起止时间</span><div class="days">${axis}</div><span>进度与倒计时</span></div>
+${rows || empty(data.generated ? "当前范围没有匹配的日程。" : "还没有快照，点击刷新数据获取日程。")}</div>
+<footer><span>北京时间 · UTC+8</span><span class="key"><i></i>已过时段<i></i>未到时段</span><span>选择日程查看详情与 UP 名单</span></footer></section>` +
     section(
       "卡池核对",
       "",
@@ -601,8 +648,16 @@ document.addEventListener("click", async (e) => {
     draft = null;
     return run(reload);
   }
+  if (act === "filter") {
+    category = id;
+    render();
+    document
+      .querySelector("[data-act=filter][aria-pressed=true]")
+      .focus({ preventScroll: true });
+    return;
+  }
   if (["prev", "next", "today"].includes(act)) {
-    offset = act === "today" ? -1 : offset + (act === "next" ? 14 : -14);
+    offset = act === "today" ? -3 : offset + (act === "next" ? 14 : -14);
     render();
     return;
   }

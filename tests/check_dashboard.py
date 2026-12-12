@@ -13,6 +13,20 @@ const state={generated:at(0),date:at(0).slice(0,10),quality:'fresh',timeline:[
 ].map(([name,start,end,p])=>({name,kind:p?"gacha":"activity",type:p?"标准寻访":"限时活动",start:at(start),end:at(end),six:p?["能天使","闪灵"]:[],five:[],four:[],weighted:[],choices:[],image:true})),history:[{sid:"demo:group:1",id:"retry",time:at(-1),success:false,attempts:2,kind:"weekly"}],pending:['retry'],settings:{theme:"rhodes",sections:["today_ops","birthday","events","pools","pool_details"]},status:{state:"valid"},subscriptions:[],watches:[],targets:[],sources:[{name:"活动数据",status:"fresh",ok:true,time:at(0)}],requests:Array.from({length:35},(_,i)=>({host:"prts.wiki",status:i===20?"error":"ok",ms:Math.floor(280+200*Math.sin(i*13)+50*Math.sin(i*4)),time:at(0)}))};
 window.AstrBotPluginPage={ready:async()=>{},apiGet:async()=>structuredClone(state),apiPost:async(path,body)=>{window.body=body;if(body.action==="save")state.settings={theme:body.theme,sections:body.sections};return {message:"完成",content:"BEGIN:VCALENDAR",date:state.date}}};
 """
+THEME_MOCK = r"""
+(() => {
+ const sdk=window.AstrBotPluginPage, get=sdk.apiGet, post=sdk.apiPost;
+ sdk.onContext=handler=>{window.setHost=dark=>{
+    document.documentElement.dataset.theme=dark?"dark":"light";
+    handler({isDark:dark});
+ }; window.setHost(false)};
+ sdk.apiGet=async(p,q)=>p==="page/appearance"?{mode:sessionStorage.mode||"dark"}:get(p,q);
+ sdk.apiPost=async(p,b)=>{
+    if(p!=="page/appearance")return post(p,b);
+    sessionStorage.mode=b.mode;return b;
+ };
+})();
+"""
 OUTPUT = Path(sys.argv[1])
 OUTPUT.mkdir(exist_ok=True, parents=True)
 with sync_playwright() as playwright:
@@ -26,7 +40,7 @@ with sync_playwright() as playwright:
             page.set_default_timeout(5000)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.add_init_script(BRIDGE)
+            page.add_init_script(BRIDGE + THEME_MOCK)
             page.route(
                 "**/*",
                 lambda route: route.fulfill(
@@ -53,6 +67,19 @@ with sync_playwright() as playwright:
 
             click(".trow").first.wait_for()
             capture("home")
+            for appearance in ("light", "dark"):
+                click("#choose-mode").click()
+                click(f"[data-mode={appearance}]").click()
+                page.wait_for_function(
+                    "v=>document.documentElement.dataset.appearance===v", arg=appearance
+                )
+                page.evaluate("v=>setHost(v==='light')", appearance)
+                assert (
+                    page.evaluate("document.documentElement.dataset.theme")
+                    == appearance
+                )
+                capture("home-" + appearance)
+
             assert click(".plot").first.bounding_box()["width"] > 180
             click(".trow").first.click()
             click("#cancel").click()
@@ -73,5 +100,20 @@ with sync_playwright() as playwright:
             )
             assert not errors, errors
             print(style, width, "passed")
+            page.reload()
+            page.wait_for_function(
+                "document.documentElement.dataset.appearance==='dark'"
+            )
+            click("#choose-mode").click()
+            click("[data-mode=auto]").click()
+            page.wait_for_function(
+                "document.documentElement.dataset.appearance==='auto'"
+            )
+            for dark in (True, False):
+                page.evaluate("v=>setHost(v)", dark)
+                assert page.evaluate("document.documentElement.dataset.theme") == (
+                    "dark" if dark else "light"
+                )
+            assert not errors, errors
             page.close()
     browser.close()

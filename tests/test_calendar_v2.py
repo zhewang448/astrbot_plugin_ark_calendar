@@ -154,7 +154,7 @@ def test_start_stop_and_independent_weekly_schedule(plugin):
                 "ark_calendar_watches",
                 "ark_calendar_retries",
             }
-            assert plugin.context.register_web_api.call_count == 2
+            assert plugin.context.register_web_api.call_count == 4
             assert plugin.service.on_snapshot == plugin._queue_watch_check
         finally:
             await plugin.terminate()
