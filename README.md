@@ -2,6 +2,8 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.26.8-00a8c6.svg)](https://github.com/AstrBotDevs/AstrBot)
 
+[下载 v2.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/tag/v2.0.0)
+
 ## 访问统计
 
 <p align="center">
@@ -49,6 +51,31 @@
 5. 如需用 B站卡池公告图补全日报，在“B站动态推送”中启用定时推送、配置目标 SID，再打开“使用B站卡池公告图补全日报”；推送有效期默认 60 分钟，可在同一配置组调整。
 
 详细安装要求、T2I 服务和运行目录见[安装、文案与运行数据](docs/operation.md)。
+
+## 升级后核对日程与订阅
+
+1. 先备份配置和整个插件数据目录，保留 `cache/` 中的投递记录。更新依赖并重载插件后，管理员可发送 `/方舟日历刷新`，再用 `/方舟日历状态` 核对刷新结果。
+2. 回到原会话发送 `/方舟订阅列表`。使用完整 SID 保存的旧订阅无需重建。用 `/方舟临期` 查看即将结束的项目，用 `/方舟周报` 查看未来七天安排。定时周报默认关闭。
+3. 在 WebUI 打开「罗德岛行动终端」，选择活动或寻访查看时间轴。导出的 ICS 是当次日程快照，游戏调整日期后需重新导出并导入日历应用。
+
+## 管理页面外观
+
+在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
+
+罗德岛行动终端默认为深色，可切换到纸色浅色模式。页面外观与群聊日报主题分别设置。时间轴显示每项的已过时长、剩余时间和开启时间，支持筛选活动和寻访。
+
+<details>
+<summary>查看管理页截图（示例数据）</summary>
+
+**罗德岛深色时间轴**
+
+![罗德岛深色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-dark.png)
+
+**纸色时间轴**
+
+![纸色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-light.png)
+
+</details>
 
 ## 效果预览
 
@@ -112,12 +139,6 @@ QQ 手机端可能会对较短的长图采用不同的预览缩放策略，导�
 - [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)：为 B站视频动态提供可选的视频解析与下载能力。
 
 本插件使用的游戏图片版权属于上海鹰角网络科技有限公司及其关联公司；PRTS 页面内容遵循其站点声明。本项目仅用于非商业信息展示。
-
-## 管理页面外观
-
-在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
-
-罗德岛行动终端默认为深色，可切换到纸色浅色模式。页面外观与群聊日报主题分别设置。时间轴显示每项的已过时长、剩余时间和开启时间，支持筛选活动和寻访。
 
 ## 本地验证与发布
 
