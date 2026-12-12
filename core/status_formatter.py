@@ -109,6 +109,7 @@ def format_operator_profile(
     recurrence_row: dict | None,
     current_pools: list,
     recruit_available: bool = True,
+    upcoming_pools: list | None = None,
 ) -> str:
     """汇总干员生日、公招、复刻历史与当前 UP 卡池的文字档案。"""
     lines = [f"【干员档案】{operator.name}"]
@@ -152,4 +153,9 @@ def format_operator_profile(
             except (TypeError, ValueError):
                 end = "时间未知"
             lines.append(f"- {pool.name}（至 {end}）")
+    if upcoming_pools:
+        lines.append("即将 UP 卡池：")
+        for pool in upcoming_pools:
+            start = datetime.fromisoformat(pool.start).astimezone(CN_TZ)
+            lines.append(f"- {pool.name}（{start:%m-%d %H:%M} 开启）")
     return "\n".join(lines)

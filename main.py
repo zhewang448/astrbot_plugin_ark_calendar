@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import astrbot.api.message_components as Comp
@@ -17,6 +18,12 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
+from .core.bulletin import (
+    announcement_links,
+    pool_roster,
+    schedule_text,
+    update_schedule,
+)
 from .core.command_args import split_name_and_time, strip_command_prefix
 from .core.config import config_int, config_strings, config_value, migrate_report_sections, sync_builtin_message_previews
 from .core.help_manager import HelpManager, command_rows, generate_help_text
@@ -107,7 +114,7 @@ BIRTHDAY_COMMAND = CommandSpec(
 OPERATOR_COMMAND = CommandSpec(
     "方舟干员",
     ("干员档案", "方舟干员档案"),
-    "查看干员档案：星级职业、生日、公招词条、最近 UP 与黄票商店记录、当前 UP 卡池。",
+    "查看干员档案：星级职业、生日、公招词条、最近 UP 与黄票商店记录、当前和即将开放的 UP 卡池。",
     argument_hint="<干员名称>",
     example="/方舟干员 玫兰莎",
 )
@@ -120,21 +127,21 @@ STATUS_COMMAND = CommandSpec(
 SUBSCRIBE_COMMAND = CommandSpec(
     "方舟订阅",
     ("订阅方舟活动", "订阅卡池"),
-    "订阅活动或卡池，在结束前一天提醒。",
+    "分次添加开始时、结束前3天、结束前2小时或商店关闭前提醒。只给时间时在结束前一天提醒。",
     argument_hint="<活动/卡池名称> [提醒时间]",
     example="/方舟订阅 危机合约 · 熔火行动 20:30",
 )
 UNSUBSCRIBE_COMMAND = CommandSpec(
     "方舟取消订阅",
     ("取消订阅方舟", "取消订阅卡池"),
-    "取消订阅活动或卡池。",
-    argument_hint="<活动/卡池名称>",
+    "不填阶段时移除整个活动及配套商店提醒，也可指定单个阶段。",
+    argument_hint="<活动/卡池名称> [提醒阶段]",
     example="/方舟取消订阅 危机合约 · 熔火行动",
 )
 SUBSCRIPTION_LIST_COMMAND = CommandSpec(
     "方舟订阅列表",
     ("我的方舟订阅", "查看订阅"),
-    "查看当前订阅的所有活动、卡池和蹲池干员。",
+    "查看当前会话中的活动、卡池、蹲池与进店提醒。",
     example="/方舟订阅列表",
 )
 WATCH_COMMAND = CommandSpec(
@@ -199,8 +206,64 @@ HISTORICAL_COMMAND = CommandSpec(
     example="/方舟历史日程测试 2026-07-01",
 )
 
-SUBSCRIPTION_COMMANDS = (SUBSCRIBE_COMMAND, UNSUBSCRIBE_COMMAND, SUBSCRIPTION_LIST_COMMAND, WATCH_COMMAND, UNWATCH_COMMAND)
-USER_COMMANDS = (CALENDAR_COMMAND, BIRTHDAY_COMMAND, OPERATOR_COMMAND, STATUS_COMMAND, *SUBSCRIPTION_COMMANDS, BILIBILI_DYNAMIC_COMMAND, RECRUIT_COMMAND, RECURRENCE_COMMAND, HELP_COMMAND)
+SHOP_WATCH_COMMAND = CommandSpec(
+    "方舟蹲进店",
+    ("蹲进店",),
+    "指定干员进入凭证兑换时提醒。",
+    "<干员名称>",
+    "/方舟蹲进店 史尔特尔",
+)
+SHOP_UNWATCH_COMMAND = CommandSpec(
+    "方舟取消蹲进店",
+    ("取消蹲进店",),
+    "停止跟踪干员进店。",
+    "<干员名称>",
+    "/方舟取消蹲进店 史尔特尔",
+)
+DEADLINES_COMMAND = CommandSpec(
+    "方舟临期", (), "未来三天的活动、卡池和商店截止时间。", example="/方舟临期"
+)
+WEEKLY_COMMAND = CommandSpec(
+    "方舟周报", (), "未来七天的日程、生日和凭证兑换。", example="/方舟周报"
+)
+CHANGES_COMMAND = CommandSpec(
+    "方舟卡池变更", (), "最近观察到的卡池变更。", example="/方舟卡池变更"
+)
+ROSTER_COMMAND = CommandSpec(
+    "方舟卡池名单",
+    (),
+    "查看各星级 UP、特殊加权和可选干员。",
+    "[卡池名称]",
+    "/方舟卡池名单",
+)
+POSTS_COMMAND = CommandSpec(
+    "方舟公告", (), "按活动名关联官方动态。", example="/方舟公告"
+)
+SUBSCRIPTION_COMMANDS = (
+    SUBSCRIBE_COMMAND,
+    UNSUBSCRIBE_COMMAND,
+    SUBSCRIPTION_LIST_COMMAND,
+    WATCH_COMMAND,
+    UNWATCH_COMMAND,
+    SHOP_WATCH_COMMAND,
+    SHOP_UNWATCH_COMMAND,
+)
+USER_COMMANDS = (
+    CALENDAR_COMMAND,
+    BIRTHDAY_COMMAND,
+    OPERATOR_COMMAND,
+    STATUS_COMMAND,
+    *SUBSCRIPTION_COMMANDS,
+    BILIBILI_DYNAMIC_COMMAND,
+    RECRUIT_COMMAND,
+    RECURRENCE_COMMAND,
+    DEADLINES_COMMAND,
+    WEEKLY_COMMAND,
+    CHANGES_COMMAND,
+    ROSTER_COMMAND,
+    POSTS_COMMAND,
+    HELP_COMMAND,
+)
 ADMIN_COMMANDS = (REFRESH_COMMAND, HISTORICAL_COMMAND, BILIBILI_DYNAMIC_TEST_COMMAND)
 
 
@@ -229,6 +292,11 @@ class ArkCalendarPlugin(Star):
         self.help_cache = HelpImageCache(self.data_dir / "render", self._help_signature())
         self.subscription_manager = SubscriptionManager(self.data_dir, logger)
         self.operator_watch_manager = OperatorWatchManager(self.data_dir, logger)
+        self.shop_watch_manager = OperatorWatchManager(self.data_dir, logger)
+        self.shop_watch_manager.FILE_NAME = "shop_watches.json"
+        self._watch_task: asyncio.Task | None = None
+        self._pending_watch_snapshot = None
+        self._delivery_lock = asyncio.Lock()
         self.bilibili_manager: BilibiliDynamicManager | None = None
         self.recruitment_source: RecruitmentSource | None = None
         self.image_manager = CalendarImageManager(
@@ -249,6 +317,11 @@ class ArkCalendarPlugin(Star):
 
     async def initialize(self) -> None:
         await self.service.initialize()
+        if hasattr(self.context, "register_web_api"):
+            from .core.calendar_page import CalendarPage
+
+            self._calendar_page = CalendarPage(self)
+        self.service.on_snapshot = self._queue_watch_check
         # service.initialize() 之后 http 和 assets 才就绪，所以在这里创建 bilibili 相关对象。
         bilibili_source = BilibiliDynamicSource(
             http=self.service.http,
@@ -288,6 +361,10 @@ class ArkCalendarPlugin(Star):
 
     async def terminate(self) -> None:
         self._unregister_ai_tools()
+        self.service.on_snapshot = None
+        if self._watch_task and not self._watch_task.done():
+            self._watch_task.cancel()
+            await asyncio.gather(self._watch_task, return_exceptions=True)
         if self._bilibili_baseline_task and not self._bilibili_baseline_task.done():
             self._bilibili_baseline_task.cancel()
             await asyncio.gather(self._bilibili_baseline_task, return_exceptions=True)
@@ -373,6 +450,21 @@ class ArkCalendarPlugin(Star):
         ))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
+    @staticmethod
+    def _rendered_result(event: AstrMessageEvent, rendered: Path | str | bytes):
+        """Send an in-memory render directly when disk caching is unavailable.
+
+        Args:
+            event: Calling chat event.
+            rendered: Validated T2I output.
+
+        Returns:
+            An image response for the current event.
+        """
+        if isinstance(rendered, bytes):
+            return event.chain_result([Comp.Image.fromBytes(rendered)])
+        return event.image_result(str(rendered))
+
     @filter.command(CALENDAR_COMMAND.name, alias=CALENDAR_COMMAND.alias_set)
     async def calendar_command(self, event: AstrMessageEvent):
         """生成明日方舟活动、寻访、生日和今日信息长图。"""
@@ -396,7 +488,7 @@ class ArkCalendarPlugin(Star):
             image, image_state, fallback_manifest = await self.image_manager.get_calendar_image(snapshot, display_config)
             if image_state == "fallback":
                 yield event.plain_result(self.image_manager.fallback_notice(fallback_manifest, self.messages))
-            yield event.image_result(str(image))
+            yield self._rendered_result(event, image)
             await self.notification_manager.observe_health(outcome, "手动日历")
         except Exception:
             logger.error("生成方舟日历失败。", exc_info=True)
@@ -469,7 +561,16 @@ class ArkCalendarPlugin(Star):
         item_name: str = "",
         remind_time: str = "",
     ):
-        """订阅活动或卡池，在结束前一天提醒。"""
+        """Subscribe to one milestone for a selected activity or pool.
+
+        Args:
+            event: Current sender and chat.
+            item_name: Activity or pool name.
+            remind_time: Previous-day time or a named reminder stage.
+
+        Yields:
+            A confirmation, a list of matches or an explanation.
+        """
         # 优先从原文剥命令名后整段解析，避免名称里的空格被框架切碎。
         arg_text = self._argument_text(event, SUBSCRIBE_COMMAND, item_name, remind_time)
         name, parsed_time, invalid_time = split_name_and_time(arg_text)
@@ -485,12 +586,13 @@ class ArkCalendarPlugin(Star):
                 subscription_commands=SUBSCRIPTION_COMMANDS,
             )
             if image:
-                yield event.image_result(str(image))
+                yield self._rendered_result(event, image)
             else:
                 yield event.plain_result(self.messages.text("subscription_missing_name"))
             return
 
-        time_to_use = parsed_time or "12:00"
+        stage = parsed_time if parsed_time and ":" not in parsed_time else ""
+        time_to_use = "12:00" if stage else parsed_time or "12:00"
 
         try:
             snapshot = await self.service.snapshot()
@@ -511,10 +613,23 @@ class ArkCalendarPlugin(Star):
             # message_obj.session_id 只是裸会话号，Context.send_message() 无法解析。
             session_id = event.unified_msg_origin
 
-            self.subscription_manager.add_subscription(item, user_id, session_id, time_to_use)
-            text = self.messages.text("subscription_added", name=item.name, time=time_to_use)
+            try:
+                record = self.subscription_manager.add_subscription(
+                    item, user_id, session_id, time_to_use, stage
+                )
+            except ValueError as exc:
+                if stage and str(exc).startswith(("该", "使用")):
+                    yield event.plain_result(str(exc))
+                    return
+                raise
+            text = self.messages.text(
+                "subscription_added", name=item.name, time=time_to_use
+            )
+            if stage:
+                at = parse_iso(record.remind_at).astimezone(CN_TZ)
+                text = f"已订阅「{item.name}」{stage}提醒，时间 {at:%m-%d %H:%M}。"
             shop_item = shop_timeline_item(item)
-            if shop_item:
+            if shop_item and not stage:
                 shop_end = parse_iso(shop_item.end).astimezone(CN_TZ).strftime("%m-%d %H:%M")
                 text += "\n" + self.messages.text("subscription_shop_added", shop_end=shop_end, time=time_to_use)
             self._ensure_subscription_scheduler()
@@ -526,7 +641,10 @@ class ArkCalendarPlugin(Star):
     @filter.command(UNSUBSCRIBE_COMMAND.name, alias=UNSUBSCRIBE_COMMAND.alias_set)
     async def unsubscribe_command(self, event: AstrMessageEvent, item_name: str = ""):
         """取消订阅活动或卡池。"""
-        name = self._argument_text(event, UNSUBSCRIBE_COMMAND, item_name).strip()
+        raw = self._argument_text(event, UNSUBSCRIBE_COMMAND, item_name).strip()
+        name, stage, invalid = split_name_and_time(raw)
+        if invalid or (stage and ":" in stage):
+            name, stage = raw, None
 
         if not name:
             yield event.plain_result(self.messages.text("unsubscribe_missing_name"))
@@ -536,6 +654,8 @@ class ArkCalendarPlugin(Star):
             user_id = str(event.message_obj.sender.user_id)
             session_id = event.unified_msg_origin
             subscriptions = self.subscription_manager.get_user_subscriptions(user_id, session_id)
+            if stage:
+                subscriptions = [sub for sub in subscriptions if sub.stage == stage]
             matches = drop_paired_shops(match_by_name(subscriptions, name, lambda sub: sub.item_name))
             if not matches:
                 yield event.plain_result(self.messages.text("subscription_not_found", name=name))
@@ -546,9 +666,15 @@ class ArkCalendarPlugin(Star):
                 return
             sub = matches[0]
 
-            if self.subscription_manager.remove_subscription(sub.item_id, user_id, session_id):
+            if self.subscription_manager.remove_subscription(
+                sub.item_id, user_id, session_id, stage
+            ):
                 self._schedule_next_subscription_reminder()
-                yield event.plain_result(self.messages.text("subscription_removed", name=sub.item_name))
+                yield event.plain_result(
+                    f"已取消「{sub.item_name}」{stage}提醒。"
+                    if stage
+                    else self.messages.text("subscription_removed", name=sub.item_name)
+                )
             else:
                 yield event.plain_result(self.messages.text("subscription_not_found", name=sub.item_name))
         except Exception:
@@ -563,8 +689,9 @@ class ArkCalendarPlugin(Star):
             session_id = event.unified_msg_origin
             subscriptions = self.subscription_manager.get_user_subscriptions(user_id, session_id)
             watched = self.operator_watch_manager.user_operators(user_id, session_id)
+            shopping = self.shop_watch_manager.user_operators(user_id, session_id)
 
-            if not subscriptions and not watched:
+            if not subscriptions and not watched and not shopping:
                 yield event.plain_result(self.messages.text("subscription_list_empty"))
                 return
 
@@ -576,8 +703,16 @@ class ArkCalendarPlugin(Star):
                     end_str = end_time.strftime("%Y-%m-%d %H:%M")
                 except (TypeError, ValueError):
                     end_str = "时间未知"
-                status = "✓ 已提醒" if sub.notified else f"⏰ {sub.remind_time} 提醒"
-                lines.append(f"{i}. [{type_label}] {sub.item_name}\n   结束时间：{end_str}\n   提醒设置：{status}")
+                label = sub.stage or "结束前一天"
+                at = parse_iso(sub.remind_at).astimezone(CN_TZ)
+                status = f"{label} · {at:%m-%d %H:%M}" + (
+                    " ✓ 已提醒" if sub.notified else " 待提醒"
+                )
+                lines.append(
+                    f"{i}. [{type_label}] {sub.item_name}\n   结束时间：{end_str}\n   提醒设置：{status}"
+                )
+            if shopping:
+                lines.append(f"蹲进店干员：{'、'.join(shopping)}")
             if watched:
                 lines.append(f"蹲池干员：{'、'.join(watched)}")
 
@@ -600,9 +735,9 @@ class ArkCalendarPlugin(Star):
                 return
             user_id = str(event.message_obj.sender.user_id)
             session_id = event.unified_msg_origin
-            self.operator_watch_manager.add(operator.name, user_id, session_id)
             # 当前快照里已经 UP 的卡池直接在回复里告知，并记为已提醒，避免次日重复推送。
             snapshot = await self.service.snapshot()
+            self.operator_watch_manager.add(operator.name, user_id, session_id)
             hits = [
                 (watch, pool) for watch, pool in self.operator_watch_manager.pending_hits(snapshot.gacha_pools)
                 if watch["operator"] == operator.name and watch["user_id"] == user_id and watch["session_id"] == session_id
@@ -674,12 +809,26 @@ class ArkCalendarPlugin(Star):
             )
             now = datetime.now(CN_TZ)
             current_pools = [
-                pool for pool in snapshot.gacha_pools
-                if operator.name in (*pool.six_star_up, *pool.weighted_up) and parse_iso(pool.end) > now
+                pool
+                for pool in snapshot.gacha_pools
+                if operator.name in pool.up_names
+                and parse_iso(pool.start) <= now < parse_iso(pool.end)
             ]
-            yield event.plain_result(format_operator_profile(
-                operator, recruit_tags, recurrence_row, current_pools, recruit_available=recruit_available,
-            ))
+            yield event.plain_result(
+                format_operator_profile(
+                    operator,
+                    recruit_tags,
+                    recurrence_row,
+                    current_pools,
+                    recruit_available=recruit_available,
+                    upcoming_pools=[
+                        pool
+                        for pool in snapshot.gacha_pools
+                        if operator.name in pool.up_names
+                        and now < parse_iso(pool.start)
+                    ],
+                )
+            )
         except Exception:
             logger.error("查询干员档案失败。", exc_info=True)
             yield event.plain_result(self.messages.text("operator_lookup_failed"))
@@ -785,8 +934,12 @@ class ArkCalendarPlugin(Star):
             try:
                 yield event.plain_result(self.messages.text("image_rendering_started"))
                 rendered_help = await self.renderer.recruitment_help(recruitment_help_groups())
-                if isinstance(rendered_help, (str, Path)) and Path(str(rendered_help)).is_file():
-                    yield event.image_result(str(rendered_help))
+                if (
+                    isinstance(rendered_help, bytes)
+                    or isinstance(rendered_help, (str, Path))
+                    and Path(rendered_help).is_file()
+                ):
+                    yield self._rendered_result(event, rendered_help)
                     return
             except Exception:
                 logger.warning("公招帮助图片渲染失败，回退文字版。", exc_info=True)
@@ -825,8 +978,12 @@ class ArkCalendarPlugin(Star):
             try:
                 yield event.plain_result(self.messages.text("image_rendering_started"))
                 rendered = await self.renderer.recruitment_result(results, valid_tags)
-                if isinstance(rendered, (str, Path)) and Path(str(rendered)).is_file():
-                    yield event.image_result(str(rendered))
+                if (
+                    isinstance(rendered, bytes)
+                    or isinstance(rendered, (str, Path))
+                    and Path(rendered).is_file()
+                ):
+                    yield self._rendered_result(event, rendered)
                     return
             except Exception:
                 logger.warning("公招结果图片渲染失败，回退文字版。", exc_info=True)
@@ -855,7 +1012,7 @@ class ArkCalendarPlugin(Star):
         try:
             yield event.plain_result(self.messages.text("image_rendering_started"))
             image = await self.renderer.recurrence_report(report)
-            yield event.image_result(str(image))
+            yield self._rendered_result(event, image)
         except Exception:
             logger.error("渲染未复刻排行榜失败。", exc_info=True)
             yield event.plain_result("未复刻排行榜渲染失败，请稍后重试。")
@@ -870,7 +1027,7 @@ class ArkCalendarPlugin(Star):
             admin_commands=ADMIN_COMMANDS,
         )
         if image:
-            yield event.image_result(str(image))
+            yield self._rendered_result(event, image)
         else:
             yield event.plain_result(generate_help_text(USER_COMMANDS, ADMIN_COMMANDS, HELP_COMMAND.name))
 
@@ -893,7 +1050,7 @@ class ArkCalendarPlugin(Star):
             image, _, _ = await self.image_manager.get_calendar_image(
                 snapshot, display_config, use_cache=False
             )
-            yield event.image_result(str(image))
+            yield self._rendered_result(event, image)
             await self.notification_manager.observe_health(outcome, "管理员强制刷新")
         except Exception:
             logger.error("强制刷新方舟日历失败。", exc_info=True)
@@ -920,7 +1077,7 @@ class ArkCalendarPlugin(Star):
             yield event.plain_result(self.messages.text("image_rendering_started"))
             snapshot = await self.service.historical_snapshot(target_day)
             image = await self.renderer.historical_calendar(snapshot)
-            yield event.image_result(str(image))
+            yield self._rendered_result(event, image)
         except Exception:
             logger.error("历史日程测试图片生成失败。", exc_info=True)
             yield event.plain_result(self.messages.text("historical_render_failed"))
@@ -1001,14 +1158,51 @@ class ArkCalendarPlugin(Star):
 
     def _initialize_scheduler(self) -> None:
         self.scheduler = AsyncIOScheduler(timezone=CN_TZ)
-        report_jobs = self._add_scheduled_report_jobs()
-        birthday_jobs = self._add_scheduled_birthday_greeting_job()
-        reminder_jobs = self._add_scheduled_subscription_reminder_job()
-        precache_job = self._add_daily_precache_job()
-        bilibili_job = self._add_bilibili_dynamic_job()
-        if not report_jobs and not birthday_jobs and not reminder_jobs and not precache_job and not bilibili_job:
-            self.scheduler = None
-            return
+        self.scheduler.add_job(
+            self._scheduled_watch_check,
+            "interval",
+            minutes=self._int_value(
+                "cache_and_render",
+                "watch_interval_minutes",
+                60,
+                minimum=5,
+                maximum=1440,
+            ),
+            id="ark_calendar_watches",
+            max_instances=1,
+            coalesce=True,
+        )
+        if self._value("scheduled_report", "weekly_enabled", False):
+            times, _ = parse_schedule_times(
+                [self._value("scheduled_report", "weekly_time", "08:00")]
+            )
+            day = self._value("scheduled_report", "weekly_day", "mon")
+            if times and day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+                hour, minute = map(int, times[0].split(":"))
+                self.scheduler.add_job(
+                    self._scheduled_weekly,
+                    "cron",
+                    day_of_week=day,
+                    hour=hour,
+                    minute=minute,
+                    id="ark_calendar_weekly",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=600,
+                )
+        self.scheduler.add_job(
+            self._retry_reports,
+            "interval",
+            minutes=1,
+            id="ark_calendar_retries",
+            max_instances=1,
+            coalesce=True,
+        )
+        self._add_scheduled_report_jobs()
+        self._add_scheduled_birthday_greeting_job()
+        self._add_scheduled_subscription_reminder_job()
+        self._add_daily_precache_job()
+        self._add_bilibili_dynamic_job()
         self.scheduler.start()
 
     def _add_scheduled_report_jobs(self) -> int:
@@ -1098,7 +1292,13 @@ class ArkCalendarPlugin(Star):
         job_id = "ark_calendar_subscription_reminder"
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)
-        run_at = self.subscription_manager.get_next_reminder_at()
+        try:
+            run_at = self.subscription_manager.get_next_reminder_at()
+        except (OSError, ValueError):
+            logger.exception(
+                "Cannot read subscription state. Retrying in five minutes."
+            )
+            run_at = datetime.now(CN_TZ) + timedelta(minutes=5)
         if run_at is None:
             return False
         # 已到期的提醒至少间隔 30 秒再跑，避免重试状态写不进去时同一批提醒被立即反复执行。
@@ -1247,7 +1447,6 @@ class ArkCalendarPlugin(Star):
             logger.info("每日预缓存开始：强制刷新数据并生成当天图片缓存。")
             try:
                 snapshot, outcome = await self.service.snapshot_with_outcome(force=True)
-                await self._notify_operator_watches(snapshot)
                 calendar_image, image_state, _ = await self.image_manager.get_calendar_image(snapshot, self.image_manager._display_config())
 
                 # 任务补跑或凌晨前曾生成帮助图时，先清除当天旧版本，确保使用新快照重渲染。
@@ -1299,11 +1498,18 @@ class ArkCalendarPlugin(Star):
                 )
 
     async def _notify_operator_watches(self, snapshot) -> None:
-        """卡池 UP 名单出现蹲池干员时提醒；失败的留到下次预缓存重试，不影响预缓存本身。"""
+        """Send new rate-up alerts and keep failures for the next refresh.
+
+        Args:
+            snapshot: Newly refreshed calendar.
+        """
         try:
             hits = self.operator_watch_manager.pending_hits(snapshot.gacha_pools)
         except Exception:
-            logger.error("蹲池检查失败。", exc_info=True)
+            logger.exception("Operator watch check failed")
+            await self.notification_manager.notify(
+                "蹲池状态无法读取，请检查订阅记录及日志。", "watch_state_failed"
+            )
             return
         grouped: dict[tuple[str, str], list] = defaultdict(list)
         for watch, pool in hits:
@@ -1341,12 +1547,25 @@ class ArkCalendarPlugin(Star):
             logger.info(f"定时方舟日报开始：目标 {len(targets)} 个会话，强制刷新={refresh}。")
             try:
                 snapshot, outcome = await self.service.snapshot_with_outcome(force=refresh)
-                image, image_state, _ = await self.image_manager.get_calendar_image(snapshot, self.image_manager._display_config())
+                (
+                    image,
+                    image_state,
+                    manifest,
+                ) = await self.image_manager.get_calendar_image(
+                    snapshot, self.image_manager._display_config()
+                )
                 caption = self.messages.text("scheduled_report_caption")
+                if image_state == "fallback":
+                    caption += "\n" + self.image_manager.fallback_notice(
+                        manifest, self.messages
+                    )
                 quality_notice = data_quality_notice(outcome.quality, self.messages)
                 if quality_notice:
                     caption = f"{caption}\n{quality_notice}"
-                sent, failed = await self._send_scheduled_image(targets, image, caption)
+                async with self._delivery_lock:
+                    sent, failed = await self._dispatch_reports(
+                        "daily", targets, caption, image
+                    )
                 logger.info(f"定时方舟日报完成：成功 {sent}/{len(targets)}，图片来源={image_state}。")
                 if failed:
                     await self.notification_manager.notify(
@@ -1432,33 +1651,34 @@ class ArkCalendarPlugin(Star):
                 # 按 (会话, 订阅者) 分组：同一人在同一会话的多条提醒合并成一条消息，
                 # 但不同订阅者各发一条，避免一条消息里出现多个 At 组件。
                 grouped: dict[tuple[str, str], list[Subscription]] = defaultdict(list)
-                end_texts: dict[str, tuple[str, str]] = {}
                 today = datetime.now(CN_TZ).date()
                 for sub in pending:
-                    try:
-                        end = parse_iso(sub.end_time).astimezone(CN_TZ)
-                        # 提醒可能因补跑或重试晚于前一天发出，日期按实际相对天数描述。
-                        days = (end.date() - today).days
-                        end_day = {0: "今天", 1: "明天"}.get(days, f"{end:%m-%d}")
-                        end_texts[sub.item_id] = (end_day, end.strftime("%H:%M"))
-                    except (TypeError, ValueError):
-                        end_texts[sub.item_id] = ("", "未知时间")
                     grouped[(sub.session_id, sub.user_id)].append(sub)
 
                 success_count = 0
                 for (session_id, user_id), subs in grouped.items():
                     try:
                         components, mention = mention_parts(session_id, user_id, self.context)
-                        lines = [
-                            self.messages.text(
-                                "subscription_reminder",
-                                user=mention if index == 0 else "",
-                                name=sub.item_name,
-                                end_day=end_texts.get(sub.item_id, ("", ""))[0],
-                                end_time=end_texts.get(sub.item_id, ("", "未知时间"))[1],
-                            )
-                            for index, sub in enumerate(subs)
-                        ]
+                        lines = []
+                        for index, sub in enumerate(subs):
+                            end = parse_iso(sub.end_time).astimezone(CN_TZ)
+                            days = (end.date() - today).days
+                            end_day = {0: "今天", 1: "明天"}.get(days, f"{end:%m-%d}")
+                            who = mention if index == 0 else ""
+                            if sub.stage == "开始时":
+                                lines.append(
+                                    f"{who}「{sub.item_name}」已开始，{end_day} {end:%H:%M} 结束。"
+                                )
+                            else:
+                                lines.append(
+                                    self.messages.text(
+                                        "subscription_reminder",
+                                        user=who,
+                                        name=sub.item_name,
+                                        end_day=end_day,
+                                        end_time=end.strftime("%H:%M"),
+                                    )
+                                )
 
                         use_at = bool(components)
                         components.append(Comp.Plain(text="\n\n".join(lines)))
@@ -1488,22 +1708,32 @@ class ArkCalendarPlugin(Star):
 
                 logger.info(f"订阅提醒任务完成：成功发送 {success_count} 个提醒。")
             except Exception:
-                logger.error("订阅提醒任务执行失败。", exc_info=True)
+                logger.exception("Subscription reminder failed")
+                await self.notification_manager.notify(
+                    "订阅提醒任务未完成，请检查订阅记录及日志。",
+                    "subscription_state_failed",
+                )
             finally:
                 self._schedule_next_subscription_reminder()
 
     def _birthday_greeting_pending_targets(self, targets: list[str], date_key: str) -> list[str]:
-        stored = self.service.cache.load("birthday_greeting_state.json")
-        stored = stored if isinstance(stored, dict) else {}
-        sent = stored.get("sent", {}) if isinstance(stored.get("sent", {}), dict) else {}
+        stored = self.service.cache.load_state("birthday_greeting_state.json")
+        sent = stored.get("sent", {})
+        if not isinstance(sent, dict) or not all(
+            isinstance(day, str) for day in sent.values()
+        ):
+            raise ValueError("Invalid birthday greeting state")
         return [sid for sid in targets if sent.get(sid) != date_key]
 
     def _record_birthday_greeting_targets(self, targets: list[str], date_key: str) -> None:
-        stored = self.service.cache.load("birthday_greeting_state.json")
-        stored = stored if isinstance(stored, dict) else {}
-        sent = stored.get("sent", {}) if isinstance(stored.get("sent", {}), dict) else {}
+        stored = self.service.cache.load_state("birthday_greeting_state.json")
+        sent = stored.get("sent", {})
+        if not isinstance(sent, dict) or not all(
+            isinstance(day, str) for day in sent.values()
+        ):
+            raise ValueError("Invalid birthday greeting state")
         sent.update({sid: date_key for sid in targets})
-        self.service.cache.save("birthday_greeting_state.json", {"sent": sent})
+        self.service.cache.save_state("birthday_greeting_state.json", {"sent": sent})
 
     async def _send_scheduled_text(self, targets: list[str], text: str) -> tuple[list[str], list[str]]:
         sent: list[str] = []
@@ -1515,13 +1745,496 @@ class ArkCalendarPlugin(Star):
                 failed.append(sid)
         return sent, failed
 
-    async def _send_scheduled_image(self, targets: list[str], image: Path | str, caption: str) -> tuple[int, list[str]]:
-        sent = 0
-        failed: list[str] = []
+    async def _scheduled_weekly(self) -> None:
+        """Send the weekly digest to the configured report recipients."""
+        targets = list(
+            dict.fromkeys(
+                config_strings(self._value("scheduled_report", "target_sid_list", []))
+            )
+        )
+        if not targets:
+            return
+        try:
+            text = await self._bulletin(WEEKLY_COMMAND.name, scheduled=True)
+            async with self._delivery_lock:
+                _, failed = await self._dispatch_reports("weekly", targets, text)
+            if failed:
+                await self.notification_manager.notify(
+                    f"方舟周报发送失败，目标会话数 {len(failed)}。",
+                    "weekly_send_failed",
+                )
+        except Exception:
+            logger.exception("Weekly report failed")
+            await self.notification_manager.notify(
+                "方舟周报未能完成，请检查数据源及投递记录。", "weekly_failed"
+            )
+
+    async def _dispatch_reports(
+        self,
+        kind: str,
+        targets: list[str],
+        caption: str,
+        image: Path | str | bytes | None = None,
+        retry_id: str = "",
+    ) -> tuple[int, list[str]]:
+        """Record each recipient independently under the delivery lock.
+
+        Args:
+            kind: Daily or weekly report.
+            targets: Current delivery targets.
+            caption: Report body or image caption.
+            image: Rendered daily calendar.
+            retry_id: Pending delivery when retrying one recipient.
+
+        Returns:
+            Number of accepted deliveries and failed session IDs.
+        """
+        state = self.service.cache.load_state("report_delivery.json")
+        pending = state.setdefault("pending", {})
+        history = state.setdefault("history", [])
+        if (
+            not isinstance(history, list)
+            or not isinstance(pending, dict)
+            or any(
+                not isinstance(row, dict)
+                or not row.get("sid")
+                or row.get("kind") not in ("daily", "weekly")
+                for row in pending.values()
+            )
+        ):
+            raise ValueError("Invalid report delivery state")
+        retries = self._int_value(
+            "scheduled_report", "retry_count", 2, minimum=0, maximum=6
+        )
+        failed = []
         for sid in targets:
-            components = [Comp.Plain(text=caption), Comp.Image.fromFileSystem(str(image))]
-            if await send_proactive(self.context, sid, components, logger, "定时方舟日报"):
-                sent += 1
-            else:
+            delivery_id = retry_id or uuid4().hex
+            attempts = pending.get(delivery_id, {}).get("attempts", 0) + 1
+            try:
+                components = [Comp.Plain(text=caption)]
+                if isinstance(image, bytes):
+                    components.append(Comp.Image.fromBytes(image))
+                elif image is not None:
+                    components.append(Comp.Image.fromFileSystem(str(image)))
+                ok = await send_proactive(
+                    self.context, sid, components, logger, "Scheduled calendar"
+                )
+            except Exception:
+                logger.exception("Report assembly failed")
+                ok = False
+            now = datetime.now(CN_TZ)
+            retry_at = now + timedelta(minutes=min(30, 5 * attempts))
+            row = {
+                "id": delivery_id,
+                "kind": kind,
+                "sid": sid,
+                "time": now.isoformat(),
+                "success": ok,
+                "attempts": attempts,
+                "retry_at": "",
+                "error": "" if ok else "投递失败，请检查平台连接和会话标识",
+            }
+            # A newer report supersedes older failures for the same session.
+            for key, old in list(pending.items()):
+                if old["sid"] == sid and old["kind"] == kind:
+                    del pending[key]
+            if not ok:
                 failed.append(sid)
-        return sent, failed
+                if attempts <= retries and retry_at.date() == now.date():
+                    row["retry_at"] = retry_at.isoformat()
+                pending[delivery_id] = row
+            history.append(row)
+            del history[:-200]
+            self.service.cache.save_state("report_delivery.json", state)
+        return len(targets) - len(failed), failed
+
+    async def retry_delivery(self, delivery_id: str) -> bool:
+        """Rebuild a failed same-day report for a still-enabled recipient.
+
+        Args:
+            delivery_id: Opaque ID from the pending report list.
+
+        Returns:
+            Whether this retry was submitted successfully.
+        """
+        async with self._delivery_lock:
+            state = self.service.cache.load_state("report_delivery.json")
+            row = state.get("pending", {}).get(delivery_id)
+            if not row:
+                return False
+            if (
+                not isinstance(row, dict)
+                or row.get("kind") not in ("weekly", "daily")
+                or not isinstance(row.get("sid"), str)
+            ):
+                raise ValueError("Invalid pending delivery")
+            kind, sid = row["kind"], row["sid"]
+            flag = "enabled" if kind == "daily" else "weekly_enabled"
+            if (
+                parse_iso(row["time"]).date() != datetime.now(CN_TZ).date()
+                or not self._value("scheduled_report", flag, False)
+                or sid
+                not in config_strings(
+                    self._value("scheduled_report", "target_sid_list", [])
+                )
+            ):
+                del state["pending"][delivery_id]
+                self.service.cache.save_state("report_delivery.json", state)
+                return False
+            image = None
+            try:
+                if kind == "weekly":
+                    caption = await self._bulletin(WEEKLY_COMMAND.name, scheduled=True)
+                else:
+                    snapshot, outcome = await self.service.snapshot_with_outcome()
+                    (
+                        image,
+                        image_state,
+                        manifest,
+                    ) = await self.image_manager.get_calendar_image(
+                        snapshot, self.image_manager._display_config()
+                    )
+                    caption = "\n".join(
+                        filter(
+                            None,
+                            [
+                                self.messages.text("scheduled_report_caption"),
+                                data_quality_notice(outcome.quality, self.messages),
+                                self.image_manager.fallback_notice(
+                                    manifest, self.messages
+                                )
+                                if image_state == "fallback"
+                                else "",
+                            ],
+                        )
+                    )
+            except Exception as exc:
+                logger.exception("Report retry preparation failed")
+                attempts = row["attempts"] + 1
+                now = datetime.now(CN_TZ)
+                next_at = now + timedelta(minutes=min(30, 5 * attempts))
+                retries = self._int_value(
+                    "scheduled_report", "retry_count", 2, minimum=0, maximum=6
+                )
+                retry = (
+                    next_at.isoformat()
+                    if attempts <= retries and next_at.date() == now.date()
+                    else ""
+                )
+                row.update(
+                    retry_at=retry,
+                    error=type(exc).__name__,
+                    attempts=attempts,
+                    time=now.isoformat(),
+                )
+                history = state.setdefault("history", [])
+                history.append(row)
+                del history[:-200]
+                self.service.cache.save_state("report_delivery.json", state)
+                return False
+            sent, _ = await self._dispatch_reports(
+                kind, [sid], caption, image, retry_id=delivery_id
+            )
+            return sent == 1
+
+    async def _retry_reports(self) -> None:
+        """Retry only failed recipients, preserving successes across restarts."""
+        try:
+            now = datetime.now(CN_TZ)
+            state = self.service.cache.load_state("report_delivery.json")
+            pending = state.get("pending", {})
+            if not isinstance(pending, dict) or not all(
+                isinstance(row, dict) for row in pending.values()
+            ):
+                raise ValueError("Invalid report pending queue")
+            for key, row in pending.items():
+                if parse_iso(row["time"]).date() != now.date() or (
+                    row.get("retry_at") and parse_iso(row["retry_at"]) <= now
+                ):
+                    await self.retry_delivery(key)
+        except (ValueError, OSError, KeyError, TypeError):
+            logger.exception("Report history unavailable, automatic retry paused")
+            await self.notification_manager.notify(
+                "推送记录暂时无法读取，已暂停本次自动重试。", "report_retry_failed"
+            )
+
+    @filter.command(SHOP_WATCH_COMMAND.name, alias=SHOP_WATCH_COMMAND.alias_set)
+    async def shop_watch_command(
+        self, event: AstrMessageEvent, operator_name: str = ""
+    ):
+        name = self._argument_text(event, SHOP_WATCH_COMMAND, operator_name).strip()
+        if not name:
+            yield event.plain_result("用法：/方舟蹲进店 干员名")
+            return
+        try:
+            operator, candidates = await self.service.find_operator(name)
+            if not operator:
+                yield event.plain_result(self._operator_miss_text(name, candidates))
+                return
+            snapshot = await self.service.snapshot()
+            user_id = str(event.message_obj.sender.user_id)
+            session_id = event.unified_msg_origin
+            watch = self.shop_watch_manager.add(operator.name, user_id, session_id)
+            text = f"已关注「{operator.name}」的凭证兑换，每次进店提醒一次。"
+            if any(
+                row.get("name") == operator.name
+                for row in snapshot.today_info.voucher_exchange
+            ):
+                text += "\n最近的凭证兑换名单中已有该干员。"
+                self.shop_watch_manager.mark_notified(watch, "listed")
+            yield event.plain_result(text)
+        except Exception:
+            logger.exception("Failed to register shop watch")
+            yield event.plain_result("进店提醒设置失败，请稍后重试。")
+
+    @filter.command(SHOP_UNWATCH_COMMAND.name, alias=SHOP_UNWATCH_COMMAND.alias_set)
+    async def shop_unwatch_command(
+        self, event: AstrMessageEvent, operator_name: str = ""
+    ):
+        name = self._argument_text(event, SHOP_UNWATCH_COMMAND, operator_name).strip()
+        if not name:
+            yield event.plain_result("用法：/方舟取消蹲进店 干员名")
+            return
+        try:
+            user_id = str(event.message_obj.sender.user_id)
+            sid = event.unified_msg_origin
+            if name not in self.shop_watch_manager.user_operators(user_id, sid):
+                operator, _ = await self.service.find_operator(name)
+                name = operator.name if operator else name
+            removed = self.shop_watch_manager.remove(name, user_id, sid)
+            yield event.plain_result(
+                f"已取消「{name}」的进店提醒。"
+                if removed
+                else "没有找到对应的进店提醒。"
+            )
+        except (OSError, ValueError):
+            logger.exception("Shop watch storage unavailable")
+            yield event.plain_result("进店提醒数据暂时无法读取，未更改任何记录。")
+
+    @filter.command(DEADLINES_COMMAND.name)
+    async def deadline_command(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._bulletin(DEADLINES_COMMAND.name))
+
+    @filter.command(WEEKLY_COMMAND.name)
+    async def weekly_command(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._bulletin(WEEKLY_COMMAND.name))
+
+    @filter.command(CHANGES_COMMAND.name)
+    async def changes_command(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._bulletin(CHANGES_COMMAND.name))
+
+    @filter.command(ROSTER_COMMAND.name)
+    async def roster_command(self, event: AstrMessageEvent, name: str = ""):
+        query = self._argument_text(event, ROSTER_COMMAND, name).strip()
+        yield event.plain_result(await self._bulletin(ROSTER_COMMAND.name, query))
+
+    @filter.command(POSTS_COMMAND.name)
+    async def official_posts_command(self, event: AstrMessageEvent):
+        yield event.plain_result(await self._bulletin(POSTS_COMMAND.name))
+
+    async def _bulletin(
+        self, mode: str, query: str = "", *, scheduled: bool = False
+    ) -> str:
+        """Read one consistent snapshot for a summary or roster.
+
+        Args:
+            mode: Requested bulletin command.
+            query: Optional pool name.
+            scheduled: Propagate failures to the retry queue for scheduled reports.
+
+        Returns:
+            A plain text result including a fallback warning when necessary.
+        """
+        try:
+            snapshot, outcome = await self.service.snapshot_with_outcome()
+            now = datetime.now(CN_TZ)
+            if outcome.quality == "failed":
+                raise ValueError("No usable calendar snapshot")
+            if mode == POSTS_COMMAND.name and self.bilibili_manager:
+                posts = await self.bilibili_manager.source.recent_dynamics(
+                    limit=20, download_images=False
+                )
+                await self.service.cache_bilibili_gacha_banners(posts)
+            state = self.service.cache.load_state("calendar_changes.json")
+            if mode == CHANGES_COMMAND.name:
+                if outcome.quality != "fallback":
+                    update_schedule(
+                        state,
+                        snapshot,
+                        self.service.cache.load("official_posts.json") or [],
+                    )
+                rows = [
+                    f"{parse_iso(item['time']):%m-%d %H:%M}　{item['text']}"
+                    for item in reversed(state.get("changes", [])[-10:])
+                ]
+                text = "\n\n".join(rows) or "暂无卡池变更。首次检查将建立基线。"
+            elif mode == POSTS_COMMAND.name:
+                links = announcement_links(
+                    snapshot, self.service.cache.load("official_posts.json") or []
+                )
+                rows = [
+                    f"{item.name}\n{links[item.id]}"
+                    for item in (
+                        *snapshot.events,
+                        *snapshot.long_term_events,
+                        *snapshot.gacha_pools,
+                    )
+                    if item.id in links
+                ]
+                text = "\n\n".join(rows) or "近期官方动态中没有匹配到完整活动名。"
+            elif mode == ROSTER_COMMAND.name:
+                rows = []
+                for pool in snapshot.gacha_pools:
+                    if (
+                        parse_iso(pool.end) <= now
+                        or query.casefold() not in pool.name.casefold()
+                    ):
+                        continue
+                    rows.append(
+                        f"{pool.name} · {parse_iso(pool.start):%m-%d %H:%M} 至 {parse_iso(pool.end):%m-%d %H:%M}\n"
+                        + (pool_roster(pool) or "名单暂未公布")
+                    )
+                text = "\n\n".join(rows) or "没有匹配到未结束的卡池。"
+            else:
+                if mode == WEEKLY_COMMAND.name:
+                    state["announcements"] = announcement_links(
+                        snapshot, self.service.cache.load("official_posts.json") or []
+                    )
+                text = schedule_text(snapshot, state, mode == WEEKLY_COMMAND.name, now)
+            return "\n".join(
+                filter(
+                    None, [data_quality_notice(outcome.quality, self.messages), text]
+                )
+            )
+        except Exception:
+            logger.exception("Calendar bulletin failed")
+            if scheduled:
+                raise
+            return "日程暂时不可用，请稍后重试。"
+
+    def _queue_watch_check(self, snapshot) -> None:
+        """Coalesce concurrent refreshes without blocking the command that refreshed.
+
+        Args:
+            snapshot: A new non-fallback snapshot.
+        """
+        self._pending_watch_snapshot = snapshot
+        if self._watch_task is None or self._watch_task.done():
+            self._watch_task = asyncio.create_task(
+                self._drain_watch_checks(), name="ark_calendar_watch_checks"
+            )
+
+    async def _scheduled_watch_check(self) -> None:
+        """Keep watches active even when image pre-rendering is disabled."""
+        try:
+            if not (
+                self.operator_watch_manager._load()
+                or self.shop_watch_manager._load()
+                or any(
+                    s.item_type == "gacha"
+                    for s in self.subscription_manager._load_all_subscriptions().values()
+                )
+            ):
+                return
+            last = self.service.last_snapshot
+            interval = self._int_value(
+                "cache_and_render",
+                "watch_interval_minutes",
+                60,
+                minimum=5,
+                maximum=1440,
+            )
+            if last and datetime.now(CN_TZ) - parse_iso(last.generated_at) < timedelta(
+                minutes=interval, seconds=-60
+            ):
+                return
+            await self.service.snapshot(force=True)
+        except (ValueError, OSError):
+            logger.exception("Watch state unavailable")
+            await self.notification_manager.notify(
+                "订阅或推送记录异常，原文件已保留。请检查日志及 .bak 文件。",
+                "watch_state_failed",
+            )
+        except Exception:
+            logger.exception("Scheduled watch refresh failed")
+
+    async def _drain_watch_checks(self) -> None:
+        """Persist new observations before dispatching personalized alerts."""
+        while self._pending_watch_snapshot is not None:
+            snapshot = self._pending_watch_snapshot
+            self._pending_watch_snapshot = None
+            try:
+                state = self.service.cache.load_state("calendar_changes.json")
+                changes = update_schedule(
+                    state,
+                    snapshot,
+                    self.service.cache.load("official_posts.json") or [],
+                )
+                active = {
+                    (sub.item_id, sub.session_id, sub.user_id)
+                    for sub in self.subscription_manager._load_all_subscriptions().values()
+                    if sub.item_type == "gacha"
+                    and parse_iso(sub.end_time) > datetime.now(CN_TZ)
+                }
+                queued = state.setdefault("pending", {})
+                for change in changes:
+                    for item_id, sid, user in active:
+                        if item_id == change["item_id"]:
+                            queued[uuid4().hex] = {**change, "sid": sid, "user": user}
+                self.service.cache.save_state("calendar_changes.json", state)
+                for key, row in list(queued.items()):
+                    sid, user = row["sid"], row["user"]
+                    if (row["item_id"], sid, user) in active and parse_iso(
+                        row["end"]
+                    ) > datetime.now(CN_TZ):
+                        parts, mention = mention_parts(sid, user, self.context)
+                        parts.append(
+                            Comp.Plain(
+                                text=f"{mention}卡池变更提醒\n{row['text']}\n原订阅时间保持不变。如需调整，请重新订阅。"
+                            )
+                        )
+                        if not await send_proactive(
+                            self.context, sid, parts, logger, "Calendar change"
+                        ):
+                            continue
+                    del queued[key]
+                    self.service.cache.save_state("calendar_changes.json", state)
+                await self._notify_operator_watches(snapshot)
+                available = {
+                    row["name"]
+                    for row in snapshot.today_info.voucher_exchange
+                    if row.get("name")
+                }
+                if not available or not any(
+                    s.name == "PRTS / 首页" and s.ok and not s.used_cache
+                    for s in snapshot.source_states
+                ):
+                    continue
+                watches = self.shop_watch_manager._load()
+                changed = False
+                for row in watches.values():
+                    if row["operator"] not in available and row["notified_pools"]:
+                        row["notified_pools"] = []
+                        changed = True
+                if changed:
+                    self.shop_watch_manager._save(watches)
+                for row in watches.values():
+                    if row["operator"] not in available or row["notified_pools"]:
+                        continue
+                    sid, user = row["session_id"], row["user_id"]
+                    parts, mention = mention_parts(sid, user, self.context)
+                    parts.append(
+                        Comp.Plain(
+                            text=f"{mention}「{row['operator']}」进入凭证兑换名单了。"
+                        )
+                    )
+                    if await send_proactive(
+                        self.context, sid, parts, logger, "Shop watch"
+                    ):
+                        self.shop_watch_manager.mark_notified(row, "listed")
+            except Exception:
+                logger.exception("Failed to process calendar watch state")
+                await self.notification_manager.notify(
+                    "卡池或进店提醒未完成，原始记录已保留，请检查日志。",
+                    "watch_state_failed",
+                )

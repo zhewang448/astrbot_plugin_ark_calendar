@@ -57,10 +57,17 @@ data/plugin_data/astrbot_plugin_ark_calendar/
 
 B站卡池公告图补全默认关闭，需要同时启用 B站定时推送并配置目标 SID。图片只用于补全已有卡池日程；正文缺少完整起止时间、包含多组时间或无法匹配对应卡池的公告会跳过。原数据源图片可用时优先使用原图，具体开关和裁剪规则见[配置与定时任务](configuration.md#b站动态推送)。
 
+## 升级到 v2.0.0
+
+1. 确认 AstrBot ≥ 4.26.8。旧版若报配置不支持 `dict`，先升级 AstrBot，再重新加载插件。升级前备份插件配置和整个插件数据目录。
+2. 保留原目录。旧版已使用完整 SID 的订阅无需重建，新版可读取原有提醒时刻；旧版缓存快照会在下次成功刷新后重建。首次重载后可执行 `/方舟日历刷新`，再查看 `/方舟日历状态` 与 `/方舟订阅列表`。周报默认关闭，主题默认为罗德岛。
+3. `subscriptions/shop_watches.json` 存放进店提醒，`cache/calendar_changes.json` 保存变更、活动商店截止时间和待重试变更，`cache/report_delivery.json` 保存最近 200 条日报与周报投递尝试及待重试会话，`cache/official_posts.json` 保存近期公告匹配所需的正文和链接。请勿把整个 `cache` 目录当作可随意清除的临时文件。
+4. 订阅、蹲池、进店、生日祝贺和动态投递等状态写入前会保留上一份非空有效文件 `.bak`。读取失败时暂停相关操作，避免把原内容覆盖为空。先排查文件权限和磁盘空间，修复后自动任务可继续重试。如果文件损坏，停用插件并备份当前目录，确认同名 `.bak` 内容正确后复制回原文件，再启用插件。恢复较旧记录有可能再次投递部分消息。
+
 ## 数据来源
 
 - [PRTS Wiki](https://prts.wiki)：首页今日信息、活动详情、卡池表格、干员资料与图片。
 - [anything-ics](https://github.com/SmallZombie/anything-ics)：活动时间与干员生日。
 - [Torappu / Arknights Asset Storage](https://torappu.prts.wiki/gamedata/latest/excel/gacha_table.json)：最新卡池开关时间、规则类型、卡池 ID 和公开招募名单；角色表用于 UP 干员名称与公招词条。
 - 卡池元数据回退源（可选）：在 `data_sources.gacha_data_url` 填写兼容 ArknightsGachaData `pool_info.json` 的镜像，可补充正式名称并作为时间轴回退源；留空不请求。原 `s-yh-china/ArknightsGachaData` 仓库已返回 404，已保存的旧默认地址会自动停用。未配置镜像时，PRTS 提供的常驻标准寻访和中坚轮换数字期号会结合 Torappu 类型还原为“常驻标准寻访-第196期”“中坚寻访-第76期”；Torappu 失败仍会正常告警并尝试现有缓存回退。
-- [PRTS Gacha Server Data](https://weedy.prts.wiki/)：补全卡池六星 UP 信息。
+- [PRTS Gacha Server Data](https://weedy.prts.wiki/)：补全普通四至六星及特殊加权 UP 信息。

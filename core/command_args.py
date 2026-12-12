@@ -59,13 +59,17 @@ def split_name_and_time(argument_text: str) -> tuple[str, str | None, bool]:
     """把参数原文拆成（名称, 提醒时间, 时间格式是否非法）。
 
     名称本身可以带空格（例如「危机合约 · 熔火行动」），所以只有当最后一个
-    token 是合法 HH:MM 时才把它当提醒时间摘出来，其余全部算名称。
+    token 是合法 HH:MM 或阶段时才把它当提醒时间摘出来，其余全部算名称。
     """
     text = normalize_text(argument_text)
     if not text:
         return "", None, False
     parts = text.split()
     if len(parts) >= 2:
+        if parts[-1] in {"开始时", "商店关闭前"} or re.fullmatch(
+            r"结束前\d+(天|小时|分钟)", parts[-1]
+        ):
+            return " ".join(parts[:-1]), parts[-1], False
         remind_time = parse_hhmm(parts[-1])
         if remind_time:
             return " ".join(parts[:-1]), remind_time, False

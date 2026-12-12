@@ -77,6 +77,7 @@ class CalendarRenderer:
             "date_cn": now.strftime("%Y / %m / %d"), "data_date_text": snapshot.calendar_date,
             "weekday": "星期" + "一二三四五六日"[now.weekday()],
             "hero": hero,
+            "calendar_theme": self.service.value("basic","calendar_theme","rhodes"),
             "show_footer": self.service.value("basic", "show_source_footer", True, "show_source_footer"),
             "section_groups": self._section_groups(self.service.report_sections()),
             "calendar_extra_blank_height": self._calendar_extra_blank_height(),
@@ -400,10 +401,10 @@ class CalendarRenderer:
             "subtitle_en": "SUBSCRIPTION DIRECTORY" if mode == "subscribe" else "COMMAND MANUAL",
             "lead": (
                 "下面是当前可以订阅的活动与寻访，复制卡片里的命令就能订阅；"
-                "在结束前一天的设定时间提醒你，不填时间默认中午 12:00。"
+                "默认结束前一天 12:00 提醒，也可另加开始时、结束前3天或结束前2小时。"
                 if mode == "subscribe"
                 else "罗德岛行动终端的全部指令与当前可订阅日程都在这里，"
-                "指令支持别名，订阅提醒在结束前一天送达。"
+                "指令支持别名，同一活动可分次添加多个提醒。"
             ),
             "version": self.service.plugin_version,
             "user_commands": user_commands,

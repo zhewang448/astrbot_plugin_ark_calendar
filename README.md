@@ -2,6 +2,8 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.26.8-00a8c6.svg)](https://github.com/AstrBotDevs/AstrBot)
 
+[下载 v2.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/tag/v2.0.0)
+
 ## 访问统计
 
 <p align="center">
@@ -10,7 +12,9 @@
 
 明日方舟信息聚合与查询插件。插件聚合 PRTS、anything-ics 与 Torappu，生成罗德岛风格的活动、寻访和作战图片，并提供订阅、生日、B站动态和公开招募工具。
 
-当前版本：`v1.4.1`
+当前版本：`v2.0.0`
+
+**升级前请确认 AstrBot ≥ 4.26.8。** 较早版本可能无法识别插件使用的字典配置。若安装或重载时出现 `dict` 类型错误，请先核对 AstrBot 版本，保留插件数据和配置。详见[升级与恢复](docs/operation.md#升级到-v200)。
 
 ## 文档导航
 
@@ -23,10 +27,11 @@
 ## 功能概览
 
 - 今日作战信息、活动与寻访时间轴、卡池详情和干员生日；同步展示 PRTS 首页的凭证兑换、新增时装、新增模组、新增关卡和新增家具。
-- 日报栏目可在配置中自由取舍和排序。
-- 活动与卡池订阅提醒，支持群聊 @ 行为；活动商店晚于活动关闭时追加商店关闭提醒。
-- 干员蹲池：卡池 UP 名单出现指定干员时提醒。
-- 干员档案：汇总星级职业、生日、公招词条、复刻与黄票商店记录、当前 UP 卡池。
+- 在 AstrBot 插件页打开「罗德岛行动终端」，查看时间轴、数据源、订阅、推送和缓存，编辑栏目、切换三套日历主题、预览图片或下载 ICS 导入个人日历。
+- `/方舟临期` 列出未来 72 小时的截止时间，`/方舟周报` 汇总未来七天的日程。自动周报可独立启用，日报和周报按会话重试失败投递。
+- 同一活动可设置多次提醒，例如 `/方舟订阅 活动名 开始时`、`/方舟订阅 活动名 结束前2小时`；只写时间保留原有前一天及配套商店提醒。
+- 蹲池覆盖四至六星 UP 和特殊加权干员，另有自选范围、蹲进店、卡池变更与官方公告关联。关闭每日图片预缓存后仍会检查。
+- 干员档案：汇总星级职业、生日、公招词条、复刻与黄票商店记录、当前与即将开放的 UP 卡池。
 - 官方 B站动态查询与推送，支持文字、图片、视频动态和转发筛选；视频动态可选借助 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser) 下载并发送视频文件。
 - B站自动推送默认仅重试一小时内的动态，长时间断线重连后丢弃过期积压；可选缓存官方卡池公告图，裁掉顶部公告栏和底部版权条，在原数据源缺图时补入日报（默认关闭，需启用 B站推送）。
 - 公开招募标签计算、别名识别和招募终端图片；按游戏内 9 小时规则计算保底；默认最多输入 5 个标签，可在配置中调整或不限制。
@@ -46,6 +51,31 @@
 5. 如需用 B站卡池公告图补全日报，在“B站动态推送”中启用定时推送、配置目标 SID，再打开“使用B站卡池公告图补全日报”；推送有效期默认 60 分钟，可在同一配置组调整。
 
 详细安装要求、T2I 服务和运行目录见[安装、文案与运行数据](docs/operation.md)。
+
+## 升级后核对日程与订阅
+
+1. 先备份配置和整个插件数据目录，保留 `cache/` 中的投递记录。更新依赖并重载插件后，管理员可发送 `/方舟日历刷新`，再用 `/方舟日历状态` 核对刷新结果。
+2. 回到原会话发送 `/方舟订阅列表`。使用完整 SID 保存的旧订阅无需重建。用 `/方舟临期` 查看即将结束的项目，用 `/方舟周报` 查看未来七天安排。定时周报默认关闭。
+3. 在 WebUI 打开「罗德岛行动终端」，选择活动或寻访查看时间轴。导出的 ICS 是当次日程快照，游戏调整日期后需重新导出并导入日历应用。
+
+## 管理页面外观
+
+在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
+
+罗德岛行动终端默认为深色，可切换到纸色浅色模式。页面外观与群聊日报主题分别设置。时间轴显示每项的已过时长、剩余时间和开启时间，支持筛选活动和寻访。
+
+<details>
+<summary>查看管理页截图（示例数据）</summary>
+
+**罗德岛深色时间轴**
+
+![罗德岛深色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-dark.png)
+
+**纸色时间轴**
+
+![纸色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-light.png)
+
+</details>
 
 ## 效果预览
 
@@ -109,3 +139,11 @@ QQ 手机端可能会对较短的长图采用不同的预览缩放策略，导�
 - [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)：为 B站视频动态提供可选的视频解析与下载能力。
 
 本插件使用的游戏图片版权属于上海鹰角网络科技有限公司及其关联公司；PRTS 页面内容遵循其站点声明。本项目仅用于非商业信息展示。
+
+## 本地验证与发布
+
+在 `test` 分支安装 `requirements.txt` 和工作流列出的测试依赖，执行 `python -m pytest -q tests`。运行 `python -m playwright install chromium` 后，用 `python tests/check_dashboard.py ./dist/screens` 检查桌面和手机布局。页面测试使用模拟数据，不连接机器人。
+
+`python .github/package.py dist` 从当前 Git 提交构建插件安装包并生成 SHA-256 校验文件，未提交的修改不会打包。安装包不含测试和 GitHub 工作流。
+
+推送到 `test` 或 `main` 时，GitHub Actions 会验证 Python 3.10 和 3.13。发布前保持两个分支除 `tests/` 外的文件一致，`main` 不保留测试目录。只有在 `main` 手动运行 **Verify plugin** 并勾选 **publish**，工作流才会在验证通过后创建新标签和 GitHub Release。已有标签不会被覆盖。

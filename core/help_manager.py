@@ -111,7 +111,7 @@ def generate_help_text(user_commands: tuple, admin_commands: tuple, help_command
         "罗德岛行动终端 · 使用说明",
         "【普通指令】\n" + "\n\n".join(spec.help_entry() for spec in user_commands),
         "【管理员指令】\n" + "\n\n".join(spec.help_entry() for spec in admin_commands),
-        "【自动日报】\n请在插件配置的「自动方舟日报」中启用任务，填写星期、发送时间和目标 SID。",
+        "【自动日报与周报】\n两项任务可分别启用，共用目标 SID 列表。周报默认在周一 08:00 发送。",
         "【自动生日祝贺】\n"
         "可单独设置每日发送时间和目标 SID；当天没有干员生日时不会发送。\n"
         "目标 SID 和管理员 SID 可在对应会话发送 /sid 获取。",

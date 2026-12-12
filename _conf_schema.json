@@ -3,6 +3,14 @@
     "description": "基础显示与交互",
     "type": "object",
     "items": {
+      "calendar_theme": {
+        "description": "日历主题",
+        "type": "string",
+        "options": ["rhodes", "night", "paper"],
+        "labels": ["罗德岛", "深海夜航", "旧日档案"],
+        "default": "rhodes",
+        "hint": "更改日报和历史日程的配色。可在罗德岛行动终端的模板页调整栏目并预览。"
+      },
       "timeline_days": {
         "description": "日历时间轴展示天数",
         "type": "int",
@@ -161,6 +169,32 @@
           "08:00"
         ],
         "hint": "可填写多个 24 小时制时间，每项使用 HH:MM，例如 08:00、18:30。"
+      },
+      "weekly_enabled": {
+        "description": "启用每周方舟周报",
+        "type": "bool",
+        "default": false,
+        "hint": "独立于日报开关，复用上方目标 SID 列表。发送未来七天的日程、生日与当前凭证兑换名单。"
+      },
+      "weekly_day": {
+        "description": "周报发送日",
+        "type": "string",
+        "default": "mon",
+        "options": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+        "labels": ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"],
+        "condition": {"weekly_enabled": true}
+      },
+      "weekly_time": {
+        "description": "周报发送时间（北京时间）",
+        "type": "string",
+        "default": "08:00",
+        "condition": {"weekly_enabled": true}
+      },
+      "retry_count": {
+        "description": "单个会话发送失败后自动重试次数",
+        "type": "int",
+        "default": 2,
+        "hint": "日报和周报分别记录结果。可填 0–6，0 停用自动重试。首次重试等待 5 分钟，之后递增，当天有效。"
       },
       "refresh_data_before_send": {
         "description": "发送前强制刷新数据源",
@@ -372,6 +406,12 @@
         "type": "int",
         "default": 12,
         "hint": "快照同时必须匹配当前数据配置和 schema；跨北京时间零点后不会继续回退。"
+      },
+      "watch_interval_minutes": {
+        "description": "卡池和凭证兑换检查间隔（分钟）",
+        "type": "int",
+        "default": 60,
+        "hint": "范围 5–1440。存在蹲池、蹲进店或卡池订阅时独立检查，也会使用普通数据刷新结果。无需开启图片预缓存。"
       },
       "daily_precache_enabled": {
         "description": "启用每日预缓存",

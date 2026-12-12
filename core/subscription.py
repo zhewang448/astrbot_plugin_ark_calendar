@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from uuid import uuid4
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,6 +46,9 @@ class Subscription:
     subscribed_at: str = ""  # 订阅时间
     notified: bool = False  # 是否已通知
 
+    stage: str = ""
+    revision: str = ""
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -60,10 +65,14 @@ class Subscription:
             session_id=str(data["session_id"]),
             remind_time=remind_time,
             # 兼容旧记录：首次加载时按其已保存的结束时间补齐固定提醒时间。
-            remind_at=str(data.get("remind_at") or _calculate_remind_at(end_time, remind_time)),
+            remind_at=str(
+                data.get("remind_at") or _calculate_remind_at(end_time, remind_time)
+            ),
             retry_at=str(data.get("retry_at", "")),
             subscribed_at=str(data.get("subscribed_at", "")),
             notified=bool(data.get("notified", False)),
+            stage=str(data.get("stage", "")),
+            revision=str(data.get("revision", "")),
         )
 
 
@@ -80,16 +89,42 @@ class SubscriptionManager:
         user_id: str,
         session_id: str,
         remind_time: str = "12:00",
+        stage: str = "",
     ) -> Subscription:
-        """添加订阅，并把本次活动结束时间与实际提醒时间一并固化。
+        """Record one fixed reminder, atomically including an optional shop.
 
-        活动商店晚于活动关闭时，同时添加一条以商店关闭时间为准的派生订阅。
+        Args:
+            item: Selected activity or pool.
+            user_id: Subscriber identity in the current session.
+            session_id: Full platform session identifier.
+            remind_time: Previous-day clock time for classic subscriptions.
+            stage: Explicit opening, relative end, or shop reminder.
+
+        Returns:
+            The newly confirmed subscription.
+
+        Raises:
+            ValueError: The requested milestone is unavailable.
         """
-        shop_item = shop_timeline_item(item)
-        if shop_item:
-            self.add_subscription(shop_item, user_id, session_id, remind_time)
         now = datetime.now(CN_TZ)
-        remind_at = _calculate_remind_at(item.end, remind_time)
+        shop = shop_timeline_item(item)
+        if stage == "商店关闭前":
+            if not shop:
+                raise ValueError("该活动暂无可用的商店关闭时间。")
+            item = shop
+        at = _calculate_remind_at(item.end, remind_time)
+        if stage == "开始时":
+            at = parse_iso(item.start).astimezone(CN_TZ).isoformat()
+        elif stage and stage != "商店关闭前":
+            match = re.fullmatch(r"结束前([1-9]\d{0,3})(天|小时|分钟)", stage)
+            if not match:
+                raise ValueError("使用 开始时、结束前3天、结束前2小时 或 商店关闭前。")
+            duration = int(match[1]) * {"天": 1440, "小时": 60, "分钟": 1}[match[2]]
+            at = (
+                parse_iso(item.end).astimezone(CN_TZ) - timedelta(minutes=duration)
+            ).isoformat()
+        if stage and stage != "商店关闭前" and parse_iso(at) <= now:
+            raise ValueError("该提醒时刻已经过去，请选择较晚的时刻。")
         sub = Subscription(
             item_id=item.id,
             item_name=item.name,
@@ -98,49 +133,59 @@ class SubscriptionManager:
             user_id=user_id,
             session_id=session_id,
             remind_time=remind_time,
-            remind_at=remind_at,
+            remind_at=at,
             subscribed_at=now.isoformat(),
-            notified=False,
+            stage=stage,
+            revision=uuid4().hex,
         )
-
-        # 加载现有订阅
         subs = self._load_all_subscriptions()
-
-        # 检查是否已订阅
-        key = self._subscription_key(item.id, user_id, session_id)
-        if key in subs:
-            self.logger.info(f"用户 {user_id} 已订阅 {item.name}，更新提醒时间为 {remind_time}")
-            # 产品约定：重新订阅是一次新的显式确认，因此用本次快照重新固化时间。
-            subs[key].end_time = item.end
-            subs[key].remind_time = remind_time
-            subs[key].remind_at = remind_at
-            subs[key].retry_at = ""
-            subs[key].notified = False  # 重置通知状态
-        else:
-            subs[key] = sub
-            self.logger.info(f"用户 {user_id} 订阅了 {item.name}，提醒时间 {remind_time}")
-
+        subs[self._subscription_key(item.id, user_id, session_id, stage)] = sub
+        if shop and not stage:
+            subs[self._subscription_key(shop.id, user_id, session_id)] = replace(
+                sub,
+                item_id=shop.id,
+                item_name=shop.name,
+                end_time=shop.end,
+                remind_at=_calculate_remind_at(shop.end, remind_time),
+                stage="商店关闭前",
+            )
         self._save_all_subscriptions(subs)
-        return subs[key]
+        return sub
 
     def remove_subscription(
         self,
         item_id: str,
         user_id: str,
         session_id: str,
+        stage: str | None = None,
     ) -> bool:
-        """取消订阅；取消活动时一并取消其活动商店订阅。"""
-        subs = self._load_all_subscriptions()
-        key = self._subscription_key(item_id, user_id, session_id)
-        subs.pop(self._subscription_key(f"{item_id}{SHOP_ITEM_SUFFIX}", user_id, session_id), None)
+        """Remove one milestone or the entire activity with its paired shop.
 
-        if key in subs:
-            item_name = subs[key].item_name
+        Args:
+            item_id: Stable identity of the selected item.
+            user_id: Subscriber in the selected session.
+            session_id: Full platform session identifier.
+            stage: Optional milestone to remove.
+
+        Returns:
+            Whether any matching subscription was found.
+        """
+        subs = self._load_all_subscriptions()
+        ids = {item_id, f"{item_id}{SHOP_ITEM_SUFFIX}"}
+        remove = [
+            key
+            for key, sub in subs.items()
+            if sub.item_id in ids
+            and sub.user_id == user_id
+            and sub.session_id == session_id
+            and (stage is None or sub.stage == stage)
+        ]
+        if not remove:
+            return False
+        for key in remove:
             del subs[key]
-            self._save_all_subscriptions(subs)
-            self.logger.info(f"用户 {user_id} 取消订阅了 {item_name}")
-            return True
-        return False
+        self._save_all_subscriptions(subs)
+        return True
 
     def get_user_subscriptions(
         self,
@@ -206,8 +251,9 @@ class SubscriptionManager:
                 subscription.item_id,
                 subscription.user_id,
                 subscription.session_id,
+                subscription.stage,
             )
-            if key in subs:
+            if key in subs and subs[key].revision == subscription.revision:
                 subs[key].notified = True
                 subs[key].retry_at = ""
                 changed = True
@@ -219,9 +265,16 @@ class SubscriptionManager:
         subs = self._load_all_subscriptions()
         for subscription in subscriptions:
             key = self._subscription_key(
-                subscription.item_id, subscription.user_id, subscription.session_id
+                subscription.item_id,
+                subscription.user_id,
+                subscription.session_id,
+                subscription.stage,
             )
-            if key in subs and not subs[key].notified:
+            if (
+                key in subs
+                and not subs[key].notified
+                and subs[key].revision == subscription.revision
+            ):
                 subs[key].retry_at = retry_at.astimezone(CN_TZ).isoformat()
         self._save_all_subscriptions(subs)
 
@@ -252,20 +305,25 @@ class SubscriptionManager:
 
     def _load_all_subscriptions(self) -> dict[str, Subscription]:
         """加载所有订阅"""
-        data = self.cache.load("subscriptions.json")
-        if not isinstance(data, dict):
-            return {}
+        data = self.cache.load_state("subscriptions.json")
 
         subs: dict[str, Subscription] = {}
         dropped = 0
         migrated = False
         for key, item in data.items():
-            if isinstance(item, dict):
-                try:
-                    sub = Subscription.from_dict(item)
-                except Exception:
-                    self.logger.warning(f"无法加载订阅记录：{key}", exc_info=True)
-                    continue
+            if not isinstance(item, dict):
+                raise ValueError("Invalid subscription record")
+            try:
+                sub = Subscription.from_dict(item)
+                for value in (
+                    sub.end_time,
+                    sub.remind_at,
+                    sub.retry_at or sub.remind_at,
+                ):
+                    parse_iso(value)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise ValueError("Invalid subscription record") from exc
+            else:
                 if not self._is_full_sid(sub.session_id):
                     # 0.4.1 及更早版本存的是裸会话号，Context.send_message() 无法解析，
                     # 这类记录永远发不出提醒，且无法反推平台，只能丢弃。
@@ -291,12 +349,15 @@ class SubscriptionManager:
     def _save_all_subscriptions(self, subs: dict[str, Subscription]) -> None:
         """保存所有订阅"""
         data = {key: sub.to_dict() for key, sub in subs.items()}
-        self.cache.save("subscriptions.json", data)
+        self.cache.save_state("subscriptions.json", data)
 
     @staticmethod
-    def _subscription_key(item_id: str, user_id: str, session_id: str) -> str:
+    def _subscription_key(
+        item_id: str, user_id: str, session_id: str, stage: str = ""
+    ) -> str:
         """生成订阅的唯一键"""
-        return f"{item_id}:{user_id}:{session_id}"
+        suffix = "" if stage in {"", "商店关闭前"} else f":stage:{stage}"
+        return f"{item_id}:{user_id}:{session_id}{suffix}"
 
 
 def _calculate_remind_at(end_time: str, remind_time: str) -> str:
@@ -350,10 +411,16 @@ def shop_timeline_item(item: TimelineItem) -> TimelineItem | None:
 def drop_paired_shops(subscriptions: list[Subscription]) -> list[Subscription]:
     """活动与其活动商店同时命中取消订阅时只保留活动；取消活动会一并取消商店。"""
     ids = {sub.item_id for sub in subscriptions}
-    return [
-        sub for sub in subscriptions
-        if not (sub.item_id.endswith(SHOP_ITEM_SUFFIX) and sub.item_id.removesuffix(SHOP_ITEM_SUFFIX) in ids)
-    ]
+    return list(
+        {
+            sub.item_id: sub
+            for sub in subscriptions
+            if not (
+                sub.item_id.endswith(SHOP_ITEM_SUFFIX)
+                and sub.item_id.removesuffix(SHOP_ITEM_SUFFIX) in ids
+            )
+        }.values()
+    )
 
 
 class OperatorWatchManager:
@@ -365,16 +432,21 @@ class OperatorWatchManager:
         self.cache = JsonCache(data_dir / "subscriptions")
         self.logger = logger
 
-    def add(self, operator: str, user_id: str, session_id: str) -> None:
+    def add(self, operator: str, user_id: str, session_id: str) -> dict[str, Any]:
         watches = self._load()
         key = f"{operator}:{user_id}:{session_id}"
-        watches.setdefault(key, {
-            "operator": operator,
-            "user_id": user_id,
-            "session_id": session_id,
-            "notified_pools": [],
-        })
+        watches.setdefault(
+            key,
+            {
+                "operator": operator,
+                "revision": uuid4().hex,
+                "user_id": user_id,
+                "session_id": session_id,
+                "notified_pools": [],
+            },
+        )
         self._save(watches)
+        return watches[key]
 
     def remove(self, operator: str, user_id: str, session_id: str) -> bool:
         watches = self._load()
@@ -404,7 +476,7 @@ class OperatorWatchManager:
             for pool in open_pools:
                 if pool.id in watch["notified_pools"]:
                     continue
-                if watch["operator"] in (*pool.six_star_up, *pool.weighted_up):
+                if watch["operator"] in pool.up_names:
                     hits.append((watch, pool))
         return hits
 
@@ -417,28 +489,37 @@ class OperatorWatchManager:
         changed = False
         for watch, pool_id in hits:
             key = f"{watch['operator']}:{watch['user_id']}:{watch['session_id']}"
-            if key in watches and pool_id not in watches[key]["notified_pools"]:
+            if (
+                key in watches
+                and watch.get("revision", "") == watches[key].get("revision", "")
+                and pool_id not in watches[key]["notified_pools"]
+            ):
                 watches[key]["notified_pools"].append(pool_id)
                 changed = True
         if changed:
             self._save(watches)
 
     def _load(self) -> dict[str, dict[str, Any]]:
-        data = self.cache.load(self.FILE_NAME)
-        if not isinstance(data, dict):
-            return {}
+        data = self.cache.load_state(self.FILE_NAME)
         watches: dict[str, dict[str, Any]] = {}
         for key, item in data.items():
             try:
+                if not isinstance(item, dict) or not isinstance(
+                    item.get("notified_pools", []), list
+                ):
+                    raise ValueError("Invalid watch history")
                 watches[key] = {
+                    "revision": str(item.get("revision", "")),
                     "operator": str(item["operator"]),
                     "user_id": str(item["user_id"]),
                     "session_id": str(item["session_id"]),
-                    "notified_pools": [str(pool_id) for pool_id in item.get("notified_pools", [])],
+                    "notified_pools": [
+                        str(pool_id) for pool_id in item.get("notified_pools", [])
+                    ],
                 }
-            except (KeyError, TypeError, AttributeError):
-                self.logger.warning(f"无法加载蹲池记录：{key}")
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("Invalid watch record") from exc
         return watches
 
     def _save(self, watches: dict[str, dict[str, Any]]) -> None:
-        self.cache.save(self.FILE_NAME, watches)
+        self.cache.save_state(self.FILE_NAME, watches)
