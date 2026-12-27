@@ -59,6 +59,12 @@ data/plugin_data/astrbot_plugin_ark_calendar/
 
 B站卡池公告图补全默认关闭，需要同时启用 B站定时推送并配置目标 SID。图片只用于补全已有卡池日程；正文缺少完整起止时间、包含多组时间或无法匹配对应卡池的公告会跳过。原数据源图片可用时优先使用原图，具体开关和裁剪规则见[配置与定时任务](configuration.md#b站动态推送)。
 
+## 升级到 v2.1.0
+
+要求 AstrBot ≥ 4.26.8。原有订阅可保留。调用方不再能用 `confirmed=true` 直接修改订阅；请引导用户在原会话中于 2 分钟内点击按钮或发送 `/方舟确认 <确认码>`。
+
+从 v2.0.0 升级时沿用下方备份和恢复步骤。
+
 ## 升级到 v2.0.0
 
 1. 确认 AstrBot ≥ 4.26.8。旧版若报配置不支持 `dict`，先升级 AstrBot。备份 `data/plugins/astrbot_plugin_ark_calendar/`、`data/config/astrbot_plugin_ark_calendar_config.json` 和整个 `data/plugin_data/astrbot_plugin_ark_calendar/`。备份放在插件扫描目录之外。
