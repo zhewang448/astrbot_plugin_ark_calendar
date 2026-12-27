@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 from dataclasses import asdict
 from datetime import datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -12,6 +13,8 @@ from .models import CalendarSnapshot, parse_iso
 from .render_cache import validate_rendered_image
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
+# options.timeout 只约束服务端截图；额外给网络传输留出有限时间。
+T2I_TRANSFER_GRACE_SECONDS = 10
 # 首页亮点三栏共用 .highlight-grid，相邻时排在同一行。
 HIGHLIGHT_SECTIONS = ("voucher_exchange", "new_skins", "new_modules")
 
@@ -47,11 +50,17 @@ class CalendarRenderer:
         now = parse_iso(snapshot.generated_at)
         items = [self._timeline(x, start, end, now) for x in snapshot.events]
         pools = [self._timeline(x, start, end, now) for x in self._visible_gacha_pools(snapshot.gacha_pools)]
-        pool_details = self._pool_details(pools)
+        # 时间轴与详情卡是同一批池，但各用不同尺寸的图，避免向 T2I 重复传输 base64。
+        pool_details = [
+            {key: value for key, value in pool.items() if key not in {"image", "images"}}
+            for pool in self._pool_details(pools)
+        ]
+        for pool in pools:
+            pool.pop("detail_image", None)
         longs = [self._timeline(x, start, end, now) for x in snapshot.long_term_events]
         hero = next(
             # 时间轴会保留已结束项目用于展示历史；头图只应从未结束项目中选择。
-            (x["image"] for x in [*items, *pools, *longs] if x["image"] and parse_iso(x["end"]) > now),
+            (x["image"] for x in chain(items, pools, longs) if x["image"] and parse_iso(x["end"]) > now),
             "",
         )
         timeline_days = max(1, (end - start).days)
@@ -318,7 +327,15 @@ class CalendarRenderer:
         return min(300, max(5, seconds)) * 1000
 
     async def _html_render(self, template: str, data: dict, options: dict) -> str | Path | bytes:
-        rendered = await self.plugin.html_render(template, data, return_url=False, options=options)
+        screenshot_ms = options.get("timeout") or self._render_timeout_ms()
+        budget = screenshot_ms / 1000 + T2I_TRANSFER_GRACE_SECONDS
+        try:
+            rendered = await asyncio.wait_for(
+                self.plugin.html_render(template, data, return_url=False, options=options),
+                timeout=budget,
+            )
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"T2I 调用超时（含传输预算 {budget:g} 秒）") from exc
         image_type = str(options.get("type", "png") or "png").lower()
         try:
             validate_rendered_image(rendered, image_type)

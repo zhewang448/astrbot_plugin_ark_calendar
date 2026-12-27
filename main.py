@@ -52,7 +52,8 @@ from .core.subscription import (
     shop_timeline_item,
 )
 from .core.bilibili_manager import BilibiliDynamicManager
-from .core.ai_tools import TOOL_NAMES, build_ai_tools
+from .core.ai_confirmation import AIConfirmation, BUTTON_ID
+from .core.ai_tools import _enabled_names, register_ai_tools, unregister_ai_tools
 from .core.recruitment_calculator import (
     RECRUITMENT_EASTER_EGG_MESSAGE,
     RecruitmentCalculator,
@@ -143,6 +144,13 @@ SUBSCRIPTION_LIST_COMMAND = CommandSpec(
     ("我的方舟订阅", "查看订阅"),
     "查看当前会话中的活动、卡池、蹲池与进店提醒。",
     example="/方舟订阅列表",
+)
+CONFIRM_COMMAND = CommandSpec(
+    "方舟确认",
+    (),
+    "在发起 AI 预览的会话中确认订阅变更，仅本人可用，2 分钟有效。",
+    argument_hint="<确认码>",
+    example="/方舟确认 <确认码>",
 )
 WATCH_COMMAND = CommandSpec(
     "方舟蹲池",
@@ -243,6 +251,7 @@ SUBSCRIPTION_COMMANDS = (
     SUBSCRIBE_COMMAND,
     UNSUBSCRIBE_COMMAND,
     SUBSCRIPTION_LIST_COMMAND,
+    CONFIRM_COMMAND,
     WATCH_COMMAND,
     UNWATCH_COMMAND,
     SHOP_WATCH_COMMAND,
@@ -313,7 +322,8 @@ class ArkCalendarPlugin(Star):
         self._daily_precache_time = "04:00"
         self._startup_precache_task: asyncio.Task[None] | None = None
         self._bilibili_baseline_task: asyncio.Task[None] | None = None
-        self._ai_tools_registered = False
+        self._registered_ai_tools = ()
+        self.ai_confirmation = AIConfirmation(self, _enabled_names)
 
     async def initialize(self) -> None:
         await self.service.initialize()
@@ -347,7 +357,7 @@ class ArkCalendarPlugin(Star):
         )
         # 创建公招数据源
         self.recruitment_source = RecruitmentSource(self.service.http, game_data=self.service.game_data)
-        self._register_ai_tools()
+        register_ai_tools(self)
         self._initialize_scheduler()
         # 重载后的图片预热：默认开启，让首次帮助命令直接命中缓存。
         # v0.8.2 起帮助图请求体已降到 1.35 MB，预热不再明显影响 AstrBot 前端；
@@ -360,7 +370,8 @@ class ArkCalendarPlugin(Star):
         logger.info(f"罗德岛行动终端插件 v{self.service.plugin_version} 已初始化。")
 
     async def terminate(self) -> None:
-        self._unregister_ai_tools()
+        self.ai_confirmation.close()
+        unregister_ai_tools(self)
         self.service.on_snapshot = None
         if self._watch_task and not self._watch_task.done():
             self._watch_task.cancel()
@@ -377,35 +388,6 @@ class ArkCalendarPlugin(Star):
             self.scheduler.shutdown(wait=False)
             logger.info("方舟日历定时任务调度器已关闭。")
         await self.service.close()
-
-    def _register_ai_tools(self) -> None:
-        """按配置注册结构化只读 AI 工具；重载时同步撤销旧工具。"""
-        self._unregister_ai_tools()
-        enabled = bool(self._value("ai", "enabled", False))
-        if not enabled:
-            logger.info("方舟日历 AI 工具未启用。")
-            self._ai_tools_registered = False
-            return
-        add_tools = getattr(self.context, "add_llm_tools", None)
-        if not callable(add_tools):
-            logger.warning("当前 AstrBot 版本缺少 add_llm_tools，AI 工具未注册。")
-            self._ai_tools_registered = False
-            return
-        toolset = build_ai_tools(self)
-        add_tools(*toolset.tools)
-        self._ai_tools_registered = True
-        logger.info("方舟日历 AI 工具已注册：%s", ", ".join(toolset.names()))
-
-    def _unregister_ai_tools(self) -> None:
-        """移除本插件注册的工具，避免重载后保留旧实例引用。"""
-        manager_getter = getattr(self.context, "get_llm_tool_manager", None)
-        manager = manager_getter() if callable(manager_getter) else None
-        if manager is not None:
-            remove = getattr(manager, "remove_tool", None) or getattr(manager, "remove_func", None)
-            for name in TOOL_NAMES:
-                if callable(remove):
-                    remove(name)
-        self._ai_tools_registered = False
 
     def _ensure_subscription_scheduler(self) -> None:
         """订阅首次建立时启动仅包含一次性提醒任务的调度器。"""
@@ -553,6 +535,17 @@ class ArkCalendarPlugin(Star):
         except Exception:
             logger.error("读取方舟日历状态失败。", exc_info=True)
             yield event.plain_result(self.messages.text("status_failed"))
+
+    @filter.command(CONFIRM_COMMAND.name)
+    async def confirm_command(self, event: AstrMessageEvent, code: str = ""):
+        """确认本人刚才预览的 AI 订阅变更。"""
+        yield event.plain_result(await self.ai_confirmation.confirm(event, code))
+
+    if hasattr(filter, "button_action"):
+        @filter.button_action(BUTTON_ID)
+        async def confirm_button(self, event: AstrMessageEvent):
+            """按钮与文字命令共用一次性确认记录。"""
+            yield event.plain_result(await self.ai_confirmation.confirm_button(event))
 
     @filter.command(SUBSCRIBE_COMMAND.name, alias=SUBSCRIBE_COMMAND.alias_set)
     async def subscribe_command(
@@ -1769,6 +1762,50 @@ class ArkCalendarPlugin(Star):
                 "方舟周报未能完成，请检查数据源及投递记录。", "weekly_failed"
             )
 
+    def _delivery_state(self) -> dict:
+        """验证整批结构后再投递；无法辨认的旧队列留给管理员处理。"""
+        state = self.service.cache.load_state("report_delivery.json")
+        pending = state.setdefault("pending", {})
+        history = state.setdefault("history", [])
+        if not isinstance(history, list) or not isinstance(pending, dict):
+            raise ValueError("Invalid report delivery state")
+        for row in pending.values():
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("sid"), str)
+                or not row["sid"]
+                or row.get("kind") not in ("daily", "weekly")
+                or not isinstance(row.get("attempts", 0), int)
+            ):
+                raise ValueError("Invalid pending delivery")
+        return state
+
+    def _record_report_attempt(
+        self, state: dict, delivery_id: str, kind: str, sid: str, error: str
+    ) -> None:
+        """投递或准备失败均逐目标退避。每条完成后保存，重启不重放已提交项。"""
+        pending = state["pending"]
+        previous = pending.pop(delivery_id, {})
+        attempts = previous.get("attempts", 0) + 1
+        now = datetime.now(CN_TZ)
+        row = {
+            **previous, "id": delivery_id, "kind": kind, "sid": sid,
+            "time": now.isoformat(), "success": not error, "attempts": attempts,
+            "retry_at": "", "error": error,
+        }
+        if error:
+            next_at = now + timedelta(minutes=min(30, 5 * attempts))
+            retries = self._int_value(
+                "scheduled_report", "retry_count", 2, minimum=0, maximum=6
+            )
+            if attempts <= retries and next_at.date() == now.date():
+                row["retry_at"] = next_at.isoformat()
+            pending[delivery_id] = row
+        history = state["history"]
+        history.append(row)
+        del history[:-200]
+        self.service.cache.save_state("report_delivery.json", state)
+
     async def _dispatch_reports(
         self,
         kind: str,
@@ -1776,40 +1813,20 @@ class ArkCalendarPlugin(Star):
         caption: str,
         image: Path | str | bytes | None = None,
         retry_id: str = "",
+        *,
+        state: dict | None = None,
     ) -> tuple[int, list[str]]:
-        """Record each recipient independently under the delivery lock.
-
-        Args:
-            kind: Daily or weekly report.
-            targets: Current delivery targets.
-            caption: Report body or image caption.
-            image: Rendered daily calendar.
-            retry_id: Pending delivery when retrying one recipient.
-
-        Returns:
-            Number of accepted deliveries and failed session IDs.
-        """
-        state = self.service.cache.load_state("report_delivery.json")
-        pending = state.setdefault("pending", {})
-        history = state.setdefault("history", [])
-        if (
-            not isinstance(history, list)
-            or not isinstance(pending, dict)
-            or any(
-                not isinstance(row, dict)
-                or not row.get("sid")
-                or row.get("kind") not in ("daily", "weekly")
-                for row in pending.values()
-            )
-        ):
-            raise ValueError("Invalid report delivery state")
-        retries = self._int_value(
-            "scheduled_report", "retry_count", 2, minimum=0, maximum=6
-        )
+        """使用同一份正文，逐会话构造消息链并单独保存结果。调用者持有投递锁。"""
+        if state is None:
+            state = self._delivery_state()
+        pending = state["pending"]
+        superseded = defaultdict(list)
+        if not retry_id:
+            for key, old in pending.items():
+                if old["kind"] == kind:
+                    superseded[old["sid"]].append(key)
         failed = []
         for sid in targets:
-            delivery_id = retry_id or uuid4().hex
-            attempts = pending.get(delivery_id, {}).get("attempts", 0) + 1
             try:
                 components = [Comp.Plain(text=caption)]
                 if isinstance(image, bytes):
@@ -1822,136 +1839,91 @@ class ArkCalendarPlugin(Star):
             except Exception:
                 logger.exception("Report assembly failed")
                 ok = False
-            now = datetime.now(CN_TZ)
-            retry_at = now + timedelta(minutes=min(30, 5 * attempts))
-            row = {
-                "id": delivery_id,
-                "kind": kind,
-                "sid": sid,
-                "time": now.isoformat(),
-                "success": ok,
-                "attempts": attempts,
-                "retry_at": "",
-                "error": "" if ok else "投递失败，请检查平台连接和会话标识",
-            }
-            # A newer report supersedes older failures for the same session.
-            for key, old in list(pending.items()):
-                if old["sid"] == sid and old["kind"] == kind:
-                    del pending[key]
+            for key in superseded.pop(sid, ()):
+                del pending[key]
             if not ok:
                 failed.append(sid)
-                if attempts <= retries and retry_at.date() == now.date():
-                    row["retry_at"] = retry_at.isoformat()
-                pending[delivery_id] = row
-            history.append(row)
-            del history[:-200]
-            self.service.cache.save_state("report_delivery.json", state)
+            self._record_report_attempt(
+                state, retry_id or uuid4().hex, kind, sid,
+                "" if ok else "投递失败，请检查平台连接和会话标识",
+            )
         return len(targets) - len(failed), failed
 
-    async def retry_delivery(self, delivery_id: str) -> bool:
-        """Rebuild a failed same-day report for a still-enabled recipient.
+    async def _prepare_retry(self, kind: str) -> tuple[str, Path | str | bytes | None]:
+        if kind == "weekly":
+            return await self._bulletin(WEEKLY_COMMAND.name, scheduled=True), None
+        snapshot, outcome = await self.service.snapshot_with_outcome()
+        image, image_state, manifest = await self.image_manager.get_calendar_image(
+            snapshot, self.image_manager._display_config()
+        )
+        parts = [
+            self.messages.text("scheduled_report_caption"),
+            data_quality_notice(outcome.quality, self.messages),
+        ]
+        if image_state == "fallback":
+            parts.append(self.image_manager.fallback_notice(manifest, self.messages))
+        return "\n".join(part for part in parts if part), image
 
-        Args:
-            delivery_id: Opaque ID from the pending report list.
-
-        Returns:
-            Whether this retry was submitted successfully.
-        """
-        async with self._delivery_lock:
-            state = self.service.cache.load_state("report_delivery.json")
-            row = state.get("pending", {}).get(delivery_id)
-            if not row:
-                return False
-            if (
-                not isinstance(row, dict)
-                or row.get("kind") not in ("weekly", "daily")
-                or not isinstance(row.get("sid"), str)
-            ):
-                raise ValueError("Invalid pending delivery")
-            kind, sid = row["kind"], row["sid"]
-            flag = "enabled" if kind == "daily" else "weekly_enabled"
-            if (
-                parse_iso(row["time"]).date() != datetime.now(CN_TZ).date()
-                or not self._value("scheduled_report", flag, False)
-                or sid
-                not in config_strings(
-                    self._value("scheduled_report", "target_sid_list", [])
-                )
-            ):
-                del state["pending"][delivery_id]
-                self.service.cache.save_state("report_delivery.json", state)
-                return False
-            image = None
-            try:
-                if kind == "weekly":
-                    caption = await self._bulletin(WEEKLY_COMMAND.name, scheduled=True)
-                else:
-                    snapshot, outcome = await self.service.snapshot_with_outcome()
-                    (
-                        image,
-                        image_state,
-                        manifest,
-                    ) = await self.image_manager.get_calendar_image(
-                        snapshot, self.image_manager._display_config()
-                    )
-                    caption = "\n".join(
-                        filter(
-                            None,
-                            [
-                                self.messages.text("scheduled_report_caption"),
-                                data_quality_notice(outcome.quality, self.messages),
-                                self.image_manager.fallback_notice(
-                                    manifest, self.messages
-                                )
-                                if image_state == "fallback"
-                                else "",
-                            ],
-                        )
-                    )
-            except Exception as exc:
-                logger.exception("Report retry preparation failed")
-                attempts = row["attempts"] + 1
-                now = datetime.now(CN_TZ)
-                next_at = now + timedelta(minutes=min(30, 5 * attempts))
-                retries = self._int_value(
-                    "scheduled_report", "retry_count", 2, minimum=0, maximum=6
-                )
-                retry = (
-                    next_at.isoformat()
-                    if attempts <= retries and next_at.date() == now.date()
-                    else ""
-                )
-                row.update(
-                    retry_at=retry,
-                    error=type(exc).__name__,
-                    attempts=attempts,
-                    time=now.isoformat(),
-                )
-                history = state.setdefault("history", [])
-                history.append(row)
-                del history[:-200]
-                self.service.cache.save_state("report_delivery.json", state)
-                return False
-            sent, _ = await self._dispatch_reports(
-                kind, [sid], caption, image, retry_id=delivery_id
+    def _retry_allowed(self, row: dict) -> bool:
+        flag = "enabled" if row["kind"] == "daily" else "weekly_enabled"
+        return (
+            parse_iso(row["time"]).date() == datetime.now(CN_TZ).date()
+            and self._value("scheduled_report", flag, False)
+            and row["sid"] in config_strings(
+                self._value("scheduled_report", "target_sid_list", [])
             )
-            return sent == 1
+        )
+
+    async def retry_delivery(self, delivery_id: str) -> bool:
+        """管理页只重试明确选定的一条，不复用上一批的内容。"""
+        async with self._delivery_lock:
+            state = self._delivery_state()
+            if delivery_id not in state["pending"]:
+                return False
+            return await self._retry_pending(state, [delivery_id]) == 1
+
+    async def _retry_pending(self, state: dict, keys: list[str]) -> int:
+        """同一轮、同一种报告共享一次准备结果（包括失败），不跨轮缓存。"""
+        prepared: dict[str, tuple[str, Path | str | bytes | None]] = {}
+        errors: dict[str, str] = {}
+        pending = state["pending"]
+        submitted = 0
+        for key in keys:
+            row = pending[key]
+            kind, sid = row["kind"], row["sid"]
+            if kind not in prepared and kind not in errors and self._retry_allowed(row):
+                try:
+                    prepared[kind] = await self._prepare_retry(kind)
+                except Exception as exc:
+                    logger.exception("Report retry preparation failed: %s", kind)
+                    errors[kind] = type(exc).__name__
+            # 准备长图或先前目标的投递可能耗时，逐个复核日期、开关和目标列表。
+            if not self._retry_allowed(row):
+                del pending[key]
+                self.service.cache.save_state("report_delivery.json", state)
+                continue
+            if kind in errors:
+                self._record_report_attempt(state, key, kind, sid, errors[kind])
+                continue
+            caption, image = prepared[kind]
+            sent, _ = await self._dispatch_reports(
+                kind, [sid], caption, image, retry_id=key, state=state
+            )
+            submitted += sent
+        return submitted
 
     async def _retry_reports(self) -> None:
-        """Retry only failed recipients, preserving successes across restarts."""
+        """读取队列和选择到期项也在投递锁内，避免与手动重试重复提交。"""
         try:
-            now = datetime.now(CN_TZ)
-            state = self.service.cache.load_state("report_delivery.json")
-            pending = state.get("pending", {})
-            if not isinstance(pending, dict) or not all(
-                isinstance(row, dict) for row in pending.values()
-            ):
-                raise ValueError("Invalid report pending queue")
-            for key, row in pending.items():
-                if parse_iso(row["time"]).date() != now.date() or (
-                    row.get("retry_at") and parse_iso(row["retry_at"]) <= now
-                ):
-                    await self.retry_delivery(key)
+            async with self._delivery_lock:
+                now = datetime.now(CN_TZ)
+                state = self._delivery_state()
+                due = [
+                    key for key, row in state["pending"].items()
+                    if parse_iso(row["time"]).date() != now.date()
+                    or (row.get("retry_at") and parse_iso(row["retry_at"]) <= now)
+                ]
+                await self._retry_pending(state, due)
         except (ValueError, OSError, KeyError, TypeError):
             logger.exception("Report history unavailable, automatic retry paused")
             await self.notification_manager.notify(
@@ -2101,11 +2073,8 @@ class ArkCalendarPlugin(Star):
                         snapshot, self.service.cache.load("official_posts.json") or []
                     )
                 text = schedule_text(snapshot, state, mode == WEEKLY_COMMAND.name, now)
-            return "\n".join(
-                filter(
-                    None, [data_quality_notice(outcome.quality, self.messages), text]
-                )
-            )
+            notice = data_quality_notice(outcome.quality, self.messages)
+            return "\n".join(part for part in (notice, text) if part)
         except Exception:
             logger.exception("Calendar bulletin failed")
             if scheduled:

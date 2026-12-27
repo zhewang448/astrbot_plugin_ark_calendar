@@ -168,9 +168,21 @@ class CalendarPage:
             return error_response("请从已登录的管理面板打开。", status_code=403)
         plugin = self.plugin
         service = plugin.service
-        snapshot = service.last_snapshot or service.last_known_good_snapshot
+        cached = service.cached_snapshot()
         outcome = service.last_refresh_outcome
         warnings = []
+        if cached:
+            snapshot, quality = cached
+            if quality == "fresh" and not outcome.finished_at:
+                quality = "cached"
+        else:
+            # 诊断页保留旧日程用于排查，但不能把它标为可预览的最新数据。
+            snapshot = service.last_snapshot or service.last_known_good_snapshot
+            quality = "stale" if snapshot else "empty"
+            if outcome.finished_at and outcome.quality == "failed":
+                quality = "failed"
+            if snapshot:
+                warnings.append("此快照仅供排查。预览或导出前，请先刷新数据。")
         history, pending = [], []
         try:
             logs = service.cache.load_state("report_delivery.json")
@@ -235,7 +247,10 @@ class CalendarPage:
         subscriptions = []
         watches = []
         try:
-            for sub in plugin.subscription_manager._load_all_subscriptions().values():
+            records = plugin.subscription_manager._load_all_subscriptions(
+                read_only=True
+            )
+            for sub in records.values():
                 subscriptions.append(
                     {
                         "name": sub.item_name,
@@ -282,18 +297,14 @@ class CalendarPage:
             "sections": service.report_sections(),
         }
         status = plugin.render_cache.status(
-            snapshot, plugin.image_manager._display_config()
+            snapshot if cached else None, plugin.image_manager._display_config()
         )
         status.pop("image", None)
         return json_response(
             {
                 "date": snapshot.calendar_date if snapshot else "",
                 "generated": snapshot.generated_at if snapshot else "",
-                "quality": outcome.quality
-                if outcome.finished_at
-                else "cached"
-                if snapshot
-                else "empty",
+                "quality": quality,
                 "sources": sources,
                 "requests": list(getattr(service.http, "history", [])),
                 "timeline": timeline,
@@ -385,63 +396,33 @@ class CalendarPage:
                 elif action == "help":
                     await plugin._precache_help_images_after_reload()
                     message = "已执行帮助图预热，请查看日志确认结果。"
-                elif action in ("refresh", "preview", "render", "ics"):
-                    snapshot, outcome = await service.snapshot_with_outcome(
-                        force=action == "refresh"
+                elif action == "refresh":
+                    _, outcome = await service.snapshot_with_outcome(force=True)
+                    message = (
+                        "日历刷新完成。"
+                        if outcome.quality == "fresh"
+                        else "刷新未完整成功，请查看数据源状态。"
                     )
-                    if action != "refresh" and outcome.quality == "failed":
+                elif action in ("preview", "render", "ics"):
+                    cached = service.cached_snapshot()
+                    if cached is None:
                         return error_response(
-                            "暂无可用快照，请先刷新数据。", status_code=503
+                            "没有匹配当前配置的有效当日快照。请先点击「刷新数据」"
+                            "（刷新可能触发订阅提醒）。",
+                            status_code=503,
                         )
+                    snapshot, quality = cached
                     if action == "ics":
                         return json_response(
                             {
                                 "content": export_ics(snapshot),
                                 "date": snapshot.calendar_date,
-                                "quality": outcome.quality,
+                                "quality": quality,
+                                "time": snapshot.generated_at,
                             }
                         )
-                    if action in ("preview", "render"):
-                        (
-                            image,
-                            state,
-                            manifest,
-                        ) = await plugin.image_manager.get_calendar_image(
-                            snapshot,
-                            plugin.image_manager._display_config(),
-                            use_cache=action == "preview",
-                        )
-                        size_limit = 24 * 1024 * 1024
-                        if isinstance(image, bytes):
-                            payload = image
-                        else:
-                            path = Path(image)
-                            if path.stat().st_size > size_limit:
-                                return error_response(
-                                    "图片超过 24 MB，请降低渲染倍率。", status_code=413
-                                )
-                            payload = await asyncio.to_thread(path.read_bytes)
-                        if len(payload) > size_limit:
-                            return error_response(
-                                "图片超过 24 MB，请降低渲染倍率。", status_code=413
-                            )
-                        return json_response(
-                            {
-                                "image": base64.b64encode(payload).decode("ascii"),
-                                "type": "image/png"
-                                if payload.startswith(b"\x89PNG")
-                                else "image/jpeg",
-                                "state": state,
-                                "quality": outcome.quality,
-                                "time": (manifest or {}).get(
-                                    "snapshot_generated_at", snapshot.generated_at
-                                ),
-                            }
-                        )
-                    message = (
-                        "日历刷新完成。"
-                        if outcome.quality == "fresh"
-                        else "刷新未完整成功，请查看数据源状态。"
+                    return await self._preview(
+                        snapshot, quality, use_cache=action == "preview"
                     )
                 else:
                     return error_response("不支持的操作。", status_code=400)
@@ -453,3 +434,41 @@ class CalendarPage:
                     f"操作未完成（{type(exc).__name__}），请查看日志。", status_code=500
                 )
             return json_response({"message": message})
+
+    async def _preview(self, snapshot, quality: str, *, use_cache: bool):
+        manager = self.plugin.image_manager
+        image, state, manifest = await manager.get_calendar_image(
+            snapshot, manager._display_config(), use_cache=use_cache
+        )
+        # 图片签名不含生成时间。命中同内容旧图时，不能标成最新快照的时间。
+        if state == "cache" and not manifest and not isinstance(image, bytes):
+            load = getattr(self.plugin.render_cache, "_load_manifest", None)
+            record = load() if load else None
+            if record and record.get("image") == Path(image).name:
+                manifest = record
+        generated = (
+            snapshot.generated_at
+            if state == "rendered"
+            else (manifest or {}).get("snapshot_generated_at", "")
+        )
+        size_limit = 24 * 1024 * 1024
+        if isinstance(image, bytes):
+            payload = image
+        else:
+            path = Path(image)
+            if path.stat().st_size > size_limit:
+                return error_response(
+                    "图片超过 24 MB，请降低渲染倍率。", status_code=413
+                )
+            payload = await asyncio.to_thread(path.read_bytes)
+        if len(payload) > size_limit:
+            return error_response("图片超过 24 MB，请降低渲染倍率。", status_code=413)
+        return json_response(
+            {
+                "image": base64.b64encode(payload).decode("ascii"),
+                "type": "image/png" if payload.startswith(b"\x89PNG") else "image/jpeg",
+                "state": state,
+                "quality": "fallback" if state == "fallback" else quality,
+                "time": generated,
+            }
+        )

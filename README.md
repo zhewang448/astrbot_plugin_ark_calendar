@@ -12,7 +12,7 @@
 
 明日方舟信息聚合与查询插件。插件聚合 PRTS、anything-ics 与 Torappu，生成罗德岛风格的活动、寻访和作战图片，并提供订阅、生日、B站动态和公开招募工具。
 
-当前版本：`v2.0.0`
+当前版本：`v2.0.0`。开发分支的[未发布改动](CHANGELOG.md#未发布)不包含在上面的版本安装包中。
 
 **升级前请确认 AstrBot ≥ 4.26.8。** 较早版本可能无法识别插件使用的字典配置。若安装或重载时出现 `dict` 类型错误，请先核对 AstrBot 版本，保留插件数据和配置。详见[升级与恢复](docs/operation.md#升级到-v200)。
 
@@ -40,11 +40,11 @@
 - 日报、历史日程、帮助图、公招图和 B站动态图均支持清晰度档位。
 - 图片指令在渲染前发送进度文案，支持猫娘、极简和自定义三套消息风格。
 - 数据快照、最终图片、帮助图和网络资源缓存，以及异常降级通知。
-- 可配置的结构化 AI 工具：支持自然语言查询今日信息、活动卡池、生日、公招、未复刻、订阅状态、数据源状态和 B 站动态，并可让 AI 直接发送公招结果图；可选允许 AI 添加或取消活动/卡池订阅，并要求二次确认。
+- 可配置的结构化 AI 工具：可查询今日信息、活动卡池、生日、公招、未复刻、订阅、数据源和 B 站动态，或发送公招结果图。开启订阅变更工具后，AI 只发起预览；本人须在原会话中于 2 分钟内点击按钮或发送 `/方舟确认 <确认码>`。重载会使待确认预览失效。
 
 ## 快速开始
 
-1. 将插件目录放入 AstrBot 的 `data/plugins/`。
+1. 在 AstrBot WebUI 上传安装包，或手动放入插件目录。手动安装时确认入口是 `data/plugins/astrbot_plugin_ark_calendar/main.py`，不要多嵌套一层目录。
 2. 在 WebUI 安装依赖并启用插件。
 3. 发送 `/方舟日历帮助`（或 `/方舟终端帮助`、`/明日方舟终端帮助`）查看当前指令和配置说明。
 4. 如需视频动态附带发送视频文件，另安装并启用 [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)，再开启本插件“视频动态附带发送视频”。
@@ -54,9 +54,10 @@
 
 ## 升级后核对日程与订阅
 
-1. 先备份配置和整个插件数据目录，保留 `cache/` 中的投递记录。更新依赖并重载插件后，管理员可发送 `/方舟日历刷新`，再用 `/方舟日历状态` 核对刷新结果。
-2. 回到原会话发送 `/方舟订阅列表`。使用完整 SID 保存的旧订阅无需重建。用 `/方舟临期` 查看即将结束的项目，用 `/方舟周报` 查看未来七天安排。定时周报默认关闭。
-3. 在 WebUI 打开「罗德岛行动终端」，选择活动或寻访查看时间轴。导出的 ICS 是当次日程快照，游戏调整日期后需重新导出并导入日历应用。
+1. **升级前先备份**插件目录、配置和整个插件数据目录，尤其是 `subscriptions/` 和 `cache/`。首次读取可能迁移旧订阅；重载后预热和定时任务可能自动运行。需要完全隔离推送时，请先做[离线验证](#本地验证与发布)。
+2. 在 WebUI 打开「罗德岛行动终端」，点「读取状态」查看已有快照。「行动日程 → 寻访」按北京时间显示，点卡池可查看起止时间、各星级 UP、特殊加权和自选范围。自选名单不等于 UP，不触发蹲池提醒。
+3. 在「订阅」查看已有提醒和关注记录。聊天中，单独发送 `/方舟订阅` 查看可订阅日程，不会新建订阅；`/方舟订阅列表` 查看自己在该会话中的订阅。已有提醒按订阅时保存的时间执行，卡池改期后需要重新订阅才能调整。
+4. 「读取状态」「预览日历」「重新渲染」「导出 ICS」均不主动刷新日历数据、不触发提醒检查。无可用快照时，页面会提示先刷新。预览未命中和重新渲染仍可调用网络 T2I 并写入图片缓存。**「刷新数据」可能触发蹲池、进店和卡池变更提醒**。详见[日程与缓存排查](docs/operation.md#日程与缓存排查)。
 
 ## 管理页面外观
 
@@ -135,14 +136,22 @@ QQ 手机端可能会对较短的长图采用不同的预览缩放策略，导�
 - [anything-ics](https://github.com/SmallZombie/anything-ics)：活动时间与干员生日。
 - [Torappu / Arknights Asset Storage](https://torappu.prts.wiki/gamedata/latest/excel/gacha_table.json)：最新卡池开关时间、规则类型、卡池 ID 和公开招募名单；角色表用于 UP 干员名称与公招词条。
 - [ArknightsGachaData](https://github.com/s-yh-china/ArknightsGachaData)（已失效）：曾用于补充正式名称、历史类型和 ID，并作为时间轴回退源。原仓库及数据地址已返回 404，默认停用；已保存的旧默认地址也会自动跳过。可配置兼容 `pool_info.json` 的镜像作为回退源。未配置镜像时，PRTS 提供的常驻标准寻访和中坚轮换期号会结合 Torappu 卡池类型显示为“常驻标准寻访-第196期”“中坚寻访-第76期”。
-- [PRTS Gacha Server Data](https://weedy.prts.wiki/)：补全卡池六星 UP 信息。
+- [PRTS Gacha Server Data](https://weedy.prts.wiki/)：补全四至六星 UP 及特殊加权名单。
 - [astrbot_plugin_parser](https://github.com/Zhalslar/astrbot_plugin_parser)：为 B站视频动态提供可选的视频解析与下载能力。
 
 本插件使用的游戏图片版权属于上海鹰角网络科技有限公司及其关联公司；PRTS 页面内容遵循其站点声明。本项目仅用于非商业信息展示。
 
 ## 本地验证与发布
 
-在 `test` 分支安装 `requirements.txt` 和工作流列出的测试依赖，执行 `python -m pytest -q tests`。运行 `python -m playwright install chromium` 后，用 `python tests/check_dashboard.py ./dist/screens` 检查桌面和手机布局。页面测试使用模拟数据，不连接机器人。
+请在**含 `tests/` 的开发仓库**中使用独立 Python 环境，不要在运行中的插件目录执行。先安装 `requirements.txt` 及 `.github/workflows/verify.yml` 中的测试依赖。以下检查使用模拟数据和临时目录，不需要登录 AstrBot 或向会话发消息：
+
+```sh
+python -B -m pytest -q -p no:cacheprovider tests/test_gacha_source.py tests/test_calendar_page.py tests/test_calendar_v2.py tests/test_render_hotpaths.py tests/test_ai_confirmation.py tests/test_tool_ownership.py tests/test_audit_fixes.py::test_help_subscription_items_include_long_term_events
+python -B -m pytest -q -p no:cacheprovider tests
+ruff check --no-cache --target-version py310 --select E4,E7,E9,F . .github/package.py
+```
+
+第一条覆盖卡池边界、只读预览、AI 归属与确认、批量重试、并发取消和图片缓存，第二条运行全套。需要检查桌面和手机布局时，另装 Playwright 及 Chromium 后运行 `python tests/check_dashboard.py ./dist/screens`。该脚本模拟管理面板及投递接口，截图不代表真实机器人已加载或推送成功。
 
 `python .github/package.py dist` 从当前 Git 提交构建插件安装包并生成 SHA-256 校验文件，未提交的修改不会打包。安装包不含测试和 GitHub 工作流。
 

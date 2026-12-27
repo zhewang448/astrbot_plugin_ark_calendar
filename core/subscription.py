@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from uuid import uuid4
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
@@ -24,10 +25,14 @@ def match_by_name(items: list[T], name: str, key: Callable[[T], str]) -> list[T]
     needle = name.strip().casefold()
     if not needle:
         return []
-    exact = [item for item in items if key(item).casefold() == needle]
-    if exact:
-        return exact
-    return [item for item in items if needle in key(item).casefold() or key(item).casefold() in needle]
+    exact, fuzzy = [], []
+    for item in items:
+        candidate = key(item).casefold()
+        if candidate == needle:
+            exact.append(item)
+        elif not exact and (needle in candidate or candidate in needle):
+            fuzzy.append(item)
+    return exact or fuzzy
 
 
 @dataclass(slots=True)
@@ -82,6 +87,8 @@ class SubscriptionManager:
     def __init__(self, data_dir: Path, logger):
         self.cache = JsonCache(data_dir / "subscriptions")
         self.logger = logger
+        # 无法推断平台的旧会话不参与调度，后续保存也要原样保留。
+        self._unroutable: dict[str, dict] = {}
 
     def add_subscription(
         self,
@@ -191,10 +198,12 @@ class SubscriptionManager:
         self,
         user_id: str,
         session_id: str | None = None,
+        *,
+        read_only: bool = False,
     ) -> list[Subscription]:
-        """获取用户的所有未过期订阅。"""
-        subs = self._load_all_subscriptions()
-        self._drop_expired(subs, datetime.now(CN_TZ))
+        """获取未过期订阅；预览只在内存中迁移和筛选。"""
+        subs = self._load_all_subscriptions(read_only=read_only)
+        self._drop_expired(subs, datetime.now(CN_TZ), read_only=read_only)
         result = []
         for sub in subs.values():
             if sub.user_id == user_id:
@@ -202,29 +211,10 @@ class SubscriptionManager:
                     result.append(sub)
         return sorted(result, key=lambda s: s.end_time)
 
-    def get_due_reminders(self, now: datetime | None = None) -> list[Subscription]:
-        """返回已到投递时间且未通知的订阅，不读取活动快照。"""
-        current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
-        due: list[Subscription] = []
-        for sub in self._load_all_subscriptions().values():
-            if sub.notified:
-                continue
-            try:
-                end_time = parse_iso(sub.end_time).astimezone(CN_TZ)
-                attempt_at = _effective_attempt_at(sub)
-            except (TypeError, ValueError):
-                self.logger.warning(f"订阅 {sub.item_id} 的时间格式错误，已跳过。")
-                continue
-            if attempt_at <= current < end_time:
-                due.append(sub)
-        return due
-
-    def get_next_reminder_at(self, now: datetime | None = None) -> datetime | None:
-        """返回下一次需要投递的时间；已到期记录会在这里被清理。"""
-        current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
-        subs = self._load_all_subscriptions()
-        self._drop_expired(subs, current)
-        candidates: list[datetime] = []
+    def _reminder_windows(
+        self, subs: dict[str, Subscription]
+    ) -> Iterator[tuple[Subscription, datetime, datetime]]:
+        """调度和投递使用相同的重试优先级和右开截止时间。"""
         for sub in subs.values():
             if sub.notified:
                 continue
@@ -235,8 +225,25 @@ class SubscriptionManager:
                 self.logger.warning(f"订阅 {sub.item_id} 的时间格式错误，已跳过。")
                 continue
             if attempt_at < end_time:
-                candidates.append(max(attempt_at, current))
-        return min(candidates, default=None)
+                yield sub, attempt_at, end_time
+
+    def get_due_reminders(self, now: datetime | None = None) -> list[Subscription]:
+        """返回已到投递时间且未通知的订阅，不读取活动快照。"""
+        current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
+        return [
+            sub for sub, attempt_at, end_time in self._reminder_windows(self._load_all_subscriptions())
+            if attempt_at <= current < end_time
+        ]
+
+    def get_next_reminder_at(self, now: datetime | None = None) -> datetime | None:
+        """返回下一次需要投递的时间；已到期记录会在这里被清理。"""
+        current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
+        subs = self._load_all_subscriptions()
+        self._drop_expired(subs, current)
+        return min(
+            (max(attempt_at, current) for _, attempt_at, _ in self._reminder_windows(subs)),
+            default=None,
+        )
 
     def mark_notified(self, subscription: Subscription) -> None:
         """标记订阅已通知"""
@@ -283,8 +290,10 @@ class SubscriptionManager:
         current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
         return self._drop_expired(self._load_all_subscriptions(), current)
 
-    def _drop_expired(self, subs: dict[str, Subscription], current: datetime) -> int:
-        """从已加载的订阅里删掉过期项并落盘，调用方可继续使用同一份字典。"""
+    def _drop_expired(
+        self, subs: dict[str, Subscription], current: datetime, *, read_only: bool = False
+    ) -> int:
+        """从已加载的字典里删掉过期项；只读查询不落盘。"""
         expired_keys: list[str] = []
         for key, sub in subs.items():
             try:
@@ -297,46 +306,45 @@ class SubscriptionManager:
         for key in expired_keys:
             del subs[key]
 
-        if expired_keys:
+        if expired_keys and not read_only:
             self._save_all_subscriptions(subs)
             self.logger.info(f"已清理 {len(expired_keys)} 个过期订阅")
 
         return len(expired_keys)
 
-    def _load_all_subscriptions(self) -> dict[str, Subscription]:
+    def _load_all_subscriptions(self, *, read_only: bool = False) -> dict[str, Subscription]:
         """加载所有订阅"""
         data = self.cache.load_state("subscriptions.json")
 
         subs: dict[str, Subscription] = {}
-        dropped = 0
+        unroutable = {}
         migrated = False
         for key, item in data.items():
             if not isinstance(item, dict):
                 raise ValueError("Invalid subscription record")
             try:
                 sub = Subscription.from_dict(item)
-                for value in (
-                    sub.end_time,
-                    sub.remind_at,
-                    sub.retry_at or sub.remind_at,
-                ):
-                    parse_iso(value)
+                parse_iso(sub.end_time)
+                parse_iso(sub.remind_at)
+                if sub.retry_at:
+                    parse_iso(sub.retry_at)
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise ValueError("Invalid subscription record") from exc
             else:
                 if not self._is_full_sid(sub.session_id):
-                    # 0.4.1 及更早版本存的是裸会话号，Context.send_message() 无法解析，
-                    # 这类记录永远发不出提醒，且无法反推平台，只能丢弃。
-                    dropped += 1
+                    unroutable[key] = item
                     continue
                 migrated = migrated or not item.get("remind_at")
                 subs[key] = sub
-        if dropped:
+        if read_only:
+            return subs
+        if unroutable and unroutable != self._unroutable:
             self.logger.warning(
-                f"已丢弃 {dropped} 条旧版订阅记录：其会话标识不是完整 SID，无法投递提醒。"
+                f"已保留并跳过 {len(unroutable)} 条会话标识不完整的旧版订阅。"
                 "请重新发送 /方舟订阅 建立订阅。"
             )
-        if dropped or migrated:
+        self._unroutable = unroutable
+        if migrated:
             self._save_all_subscriptions(subs)
         return subs
 
@@ -348,7 +356,9 @@ class SubscriptionManager:
 
     def _save_all_subscriptions(self, subs: dict[str, Subscription]) -> None:
         """保存所有订阅"""
-        data = {key: sub.to_dict() for key, sub in subs.items()}
+        if self._unroutable.keys() & subs.keys():
+            raise ValueError("订阅键与旧记录冲突，请先备份并检查订阅文件。")
+        data = {**self._unroutable, **{key: sub.to_dict() for key, sub in subs.items()}}
         self.cache.save_state("subscriptions.json", data)
 
     @staticmethod
@@ -464,21 +474,25 @@ class OperatorWatchManager:
     def pending_hits(self, pools: list[TimelineItem], now: datetime | None = None) -> list[tuple[dict[str, Any], TimelineItem]]:
         """返回尚未提醒过的 (蹲池记录, 命中卡池)；只看未结束且已公布 UP 名单的卡池。"""
         current = (now or datetime.now(CN_TZ)).astimezone(CN_TZ)
-        open_pools: list[TimelineItem] = []
+        watches = self._load()
+        if not watches:
+            return []
+        by_operator: dict[str, list[TimelineItem]] = {}
         for pool in pools:
             try:
-                if parse_iso(pool.end).astimezone(CN_TZ) > current:
-                    open_pools.append(pool)
-            except (TypeError, ValueError):
-                continue
-        hits = []
-        for watch in self._load().values():
-            for pool in open_pools:
-                if pool.id in watch["notified_pools"]:
+                if parse_iso(pool.end).astimezone(CN_TZ) <= current:
                     continue
-                if watch["operator"] in pool.up_names:
-                    hits.append((watch, pool))
-        return hits
+            except (TypeError, ValueError, AttributeError):
+                continue
+            for name in pool.up_names:
+                by_operator.setdefault(name, []).append(pool)
+        # 保持先按订阅、再按卡池的投递顺序；自选范围不是 UP。
+        return [
+            (watch, pool)
+            for watch in watches.values()
+            for pool in by_operator.get(watch["operator"], ())
+            if pool.id not in watch["notified_pools"]
+        ]
 
     def mark_notified(self, watch: dict[str, Any], pool_id: str) -> None:
         self.mark_notified_many([(watch, pool_id)])

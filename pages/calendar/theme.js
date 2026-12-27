@@ -1,7 +1,7 @@
 // The host may update data-theme on every context message. Keep manual overrides.
 const node = document.getElementById("appearance");
 const root = document.documentElement;
-const bridge = window.AstrBotPluginPage;
+const bridge = window.AstrBotPluginView ?? window.AstrBotPluginPage;
 const system = matchMedia("(prefers-color-scheme: dark)");
 const initial =
   new URLSearchParams(location.search).get("theme") || root.dataset.theme;

@@ -6,6 +6,7 @@ import re
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -51,9 +52,10 @@ def validate_rendered_image(rendered: str | Path | bytes, expected_type: str = "
         raise TypeError(f"渲染器返回了不支持的图片类型：{type(rendered).__name__}")
     source = Path(rendered)
     try:
-        if not source.is_file():
+        info = source.stat()
+        if not S_ISREG(info.st_mode):
             raise FileNotFoundError(f"渲染器未返回可用图片文件：{rendered}")
-        if source.stat().st_size <= 8:
+        if info.st_size <= 8:
             raise ValueError("渲染器返回空图片")
     except OSError as exc:
         raise FileNotFoundError(f"渲染器未返回可用图片文件：{rendered}") from exc
@@ -130,9 +132,9 @@ class CalendarImageCache:
         if not manifest:
             return None
         current = now or datetime.now(CN_TZ)
-        if manifest.get("signature") != (signature or self.signature(snapshot, display_config)):
-            return None
         if not self._is_manifest_current(manifest, current):
+            return None
+        if manifest.get("signature") != (signature or self.signature(snapshot, display_config)):
             return None
         return self._image_path(manifest)
 
@@ -144,9 +146,6 @@ class CalendarImageCache:
         manifest = self._load_manifest()
         if not manifest:
             return None
-        image = self._image_path(manifest)
-        if not image:
-            return None
         current = now or datetime.now(CN_TZ)
         if str(manifest.get("calendar_date", "")) != current.date().isoformat():
             return None
@@ -157,7 +156,8 @@ class CalendarImageCache:
                 return None
             if current - rendered_at > timedelta(hours=max(1, max_age_hours)):
                 return None
-        return image, manifest
+        image = self._image_path(manifest)
+        return (image, manifest) if image else None
 
     def store(
         self,
@@ -224,8 +224,8 @@ class CalendarImageCache:
         valid = bool(
             snapshot
             and image
-            and manifest.get("signature") == self.signature(snapshot, display_config)
             and self._is_manifest_current(manifest, current)
+            and manifest.get("signature") == self.signature(snapshot, display_config)
         )
         return {
             "state": "valid" if valid else "stale",
@@ -266,11 +266,6 @@ class CalendarImageCache:
         if not name or Path(name).name != name:
             return None
         image = self.root / name
-        try:
-            if not image.is_file() or image.stat().st_size <= 8:
-                return None
-        except OSError:
-            return None
         image_type = "jpeg" if image.suffix.lower() in {".jpg", ".jpeg"} else "png"
         try:
             validate_rendered_image(image, image_type)

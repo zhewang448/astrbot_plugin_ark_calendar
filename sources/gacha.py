@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
 from datetime import datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 from .game_data import GameDataSource
 from .http import HttpClient
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
+_OverviewRow = tuple[dict, datetime, datetime]
+
+
+@lru_cache(maxsize=4096)
+def parse_overview_time(value: str) -> datetime:
+    """校验与匹配共用不可变的北京时间，不缓存整行或匹配结果。"""
+    return datetime.strptime(value, "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
 
 
 class GachaSource:
@@ -122,6 +131,7 @@ class GachaSource:
         else:
             base_pools = list(legacy_map.values())
         result: list[dict] = []
+        overview_index = None
         for raw_pool in base_pools:
             if not isinstance(raw_pool, dict):
                 continue
@@ -142,23 +152,17 @@ class GachaSource:
                 continue
             server = server_map.get(pool_id, {})
             six, five, four, weighted = self._up_names(server, character_table)
-            selectable = []
             meta = raw_pool.get("dynMeta")
-            if (
-                pool_type == "GACHAWITHSPECIFIED6"
-                and isinstance(meta, dict)
-                and isinstance(meta.get("charIdList"), list)
-            ):
-                selectable = list(
-                    dict.fromkeys(
-                        name
-                        for char in meta["charIdList"]
-                        if isinstance(char, str)
-                        and (name := character_table.get(char, {}).get("name"))
-                    )
-                )
+            choices = meta.get("charIdList") if isinstance(meta, dict) else None
+            if pool_type != "GACHAWITHSPECIFIED6" or not isinstance(choices, list):
+                choices = []
+            selectable = list(dict.fromkeys(self._character_names(choices, character_table)))
             pool_name = legacy.get("name") or raw_pool.get("gachaPoolName", "")
-            match = self._match_overview(pool_start, pool_end, overview, pool_name)
+            if overview_index is None:
+                overview_index = self._index_overview(overview)
+            match = self._match_overview(
+                pool_start, pool_end, overview_index.get(pool_end.toordinal(), []), pool_name
+            )
             if (
                 match
                 and match.get("six")
@@ -169,30 +173,23 @@ class GachaSource:
             # ArknightsGachaData 维护了带期数的正式名称（例如“中坚甄选-第一十四期”）。
             # PRTS 的卡池一览名称有时会被压缩成“甄选14”“联合行动23”等短名，
             # 因此只有在正式名称缺失或属于占位值时，才用 PRTS 名称补齐。
-            display_name = legacy.get("name") or raw_pool.get("gachaPoolName", "")
+            display_name = pool_name
             # PRTS 对常驻标准池和中坚轮换池使用纯数字期号；配合卡池类型还原可读名称。
             if self._is_placeholder_name(display_name) and match:
-                overview_name = match.get("name", "").strip()
-                if overview_name.isdigit():
+                overview_name = match.get("name")
+                if not self._is_placeholder_name(overview_name):
+                    display_name = overview_name
+                elif isinstance(overview_name, str) and overview_name.strip().isdigit():
+                    overview_name = overview_name.strip()
                     if pool_type == "DOUBLE":
                         display_name = f"常驻标准寻访-第{overview_name}期"
                     elif pool_type in {"CLASSIC", "CLASSIC_DOUBLE"}:
                         display_name = f"中坚寻访-第{overview_name}期"
                     elif pool_type == "FESCLASSIC":
                         display_name = f"中坚甄选-第{overview_name}期"
-            if (
-                self._is_placeholder_name(display_name)
-                and match
-                and match.get("name")
-                and not self._is_placeholder_name(match.get("name"))
-            ):
-                display_name = match["name"]
             # 自选六星寻访的客户端名称仍可能是占位文案；已有可选名单时应正常展示。
-            if self._is_placeholder_name(display_name) and pool_type == "GACHAWITHSPECIFIED6":
-                meta = raw_pool.get("dynMeta")
-                choices = meta.get("charIdList") if isinstance(meta, dict) else None
-                if isinstance(choices, list) and choices:
-                    display_name = f"{self.label(pool_type)}（{len(choices)}选1）"
+            if choices and self._is_placeholder_name(display_name):
+                display_name = f"{self.label(pool_type)}（{len(choices)}选1）"
             unpublished = self._is_placeholder_name(display_name)
             if unpublished:
                 display_name = "未知卡池"
@@ -271,28 +268,37 @@ class GachaSource:
         stable_label = re.sub(r"[^0-9a-zA-Z一-龥]+", "_", label).strip("_")
         return f"source:{stable_label}:{reason}"
 
+    @staticmethod
+    def _index_overview(rows: list[dict]) -> dict[int, list[_OverviewRow]]:
+        """按结束日缩小候选范围；跨午夜的 ±6 小时匹配也必须保留原表顺序。"""
+        index: dict[int, list[_OverviewRow]] = {}
+        for row in rows:
+            try:
+                row_start = parse_overview_time(row["start"])
+                row_end = parse_overview_time(row["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            entry = (row, row_start, row_end)
+            day = row_end.toordinal()
+            for candidate in (day - 1, day, day + 1):
+                index.setdefault(candidate, []).append(entry)
+        return index
+
     @classmethod
     def _match_overview(
         cls,
         start: datetime,
         end: datetime,
-        rows: list[dict],
+        rows: list[_OverviewRow],
         pool_name: str = "",
     ) -> dict | None:
-        parsed: list[tuple[dict, datetime, datetime]] = []
-        for row in rows:
-            try:
-                row_start = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
-                row_end = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
-            except (KeyError, ValueError):
-                continue
-            parsed.append((row, row_start, row_end))
+        for row, row_start, row_end in rows:
             if abs((row_start - start).total_seconds()) <= 120 and abs((row_end - end).total_seconds()) <= 120:
                 return row
 
         normalized = cls._normalize_pool_name(pool_name)
         if normalized:
-            for row, row_start, row_end in parsed:
+            for row, row_start, row_end in rows:
                 row_name = cls._normalize_pool_name(row.get("name", ""))
                 if not row_name or not (row_name == normalized or row_name in normalized or normalized in row_name):
                     continue
@@ -305,7 +311,7 @@ class GachaSource:
 
     @staticmethod
     def _normalize_pool_name(name: str) -> str:
-        return re.sub(r"[\s·・\-—_【】『』「」]", "", name or "").lower()
+        return re.sub(r"[\s·・\-—_【】『』「」]", "", name).lower() if isinstance(name, str) else ""
 
     @staticmethod
     def _is_placeholder_name(name: object) -> bool:
@@ -317,47 +323,21 @@ class GachaSource:
         )
 
     @staticmethod
-    def _up_char_ids(server_data: dict) -> set[str]:
-        """服务器卡池数据里出现的全部 UP charId，用来判断角色缓存是否需要回源。"""
-        ids: set[str] = set()
-        for client in server_data.get("gachaPoolClient", []) or []:
-            if not isinstance(client, dict):
-                continue
-            detail = client.get("gachaPoolDetail", {})
-            detail = detail.get("detailInfo", {}) if isinstance(detail, dict) else {}
-            if not isinstance(detail, dict):
-                continue
-            up = detail.get("upCharInfo")
-            normal = up.get("perCharList") if isinstance(up, dict) else None
-            weighted = detail.get("weightUpCharInfoList")
-            groups = [
-                group
-                for batch in (normal, weighted)
-                if isinstance(batch, list)
-                for group in batch
-            ]
-            for group in groups:
-                if isinstance(group, dict) and isinstance(
-                    group.get("charIdList"), list
-                ):
-                    ids.update(
-                        char_id
-                        for char_id in group["charIdList"]
-                        if isinstance(char_id, str)
-                    )
-        return ids
+    def _character_names(ids: list, characters: dict) -> Iterator[str]:
+        for char_id in ids:
+            char = characters.get(char_id) if isinstance(char_id, str) else None
+            name = char.get("name") if isinstance(char, dict) else None
+            if isinstance(name, str) and name:
+                yield name
 
     @staticmethod
-    def _up_names(
-        server: dict, characters: dict
-    ) -> tuple[list[str], list[str], list[str], list[str]]:
+    def _up_groups(server: dict) -> Iterator[tuple[dict, bool]]:
+        """按原顺序遍历普通和特殊加权名单，二者共用结构检查。"""
         data = server.get("gachaPoolDetail")
         detail = data.get("detailInfo") if isinstance(data, dict) else None
         if not isinstance(detail, dict):
-            return [], [], [], []
+            return
         up = detail.get("upCharInfo")
-        ranks: dict[int, list[str]] = {5: [], 4: [], 3: []}
-        weighted: list[str] = []
         normal = up.get("perCharList") if isinstance(up, dict) else None
         for groups, is_weighted in (
             (normal, False),
@@ -366,19 +346,35 @@ class GachaSource:
             if not isinstance(groups, list):
                 continue
             for group in groups:
-                if not isinstance(group, dict) or not isinstance(
-                    group.get("charIdList"), list
-                ):
-                    continue
-                rank = group.get("rarityRank")
-                if not is_weighted and (not isinstance(rank, int) or rank not in ranks):
-                    continue
-                names = weighted if is_weighted else ranks[rank]
-                for char_id in group["charIdList"]:
-                    char = characters.get(char_id) if isinstance(char_id, str) else None
-                    name = char.get("name") if isinstance(char, dict) else None
-                    if isinstance(name, str) and name and name not in names:
-                        names.append(name)
+                if isinstance(group, dict) and isinstance(group.get("charIdList"), list):
+                    yield group, is_weighted
+
+    @classmethod
+    def _up_char_ids(cls, server_data: dict) -> set[str]:
+        """缓存缺项检查覆盖所有星级，包括当前未展示的星级。"""
+        return {
+            char_id
+            for client in server_data.get("gachaPoolClient", []) or []
+            if isinstance(client, dict)
+            for group, _ in cls._up_groups(client)
+            for char_id in group["charIdList"]
+            if isinstance(char_id, str)
+        }
+
+    @classmethod
+    def _up_names(
+        cls, server: dict, characters: dict
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        ranks: dict[int, list[str]] = {5: [], 4: [], 3: []}
+        weighted: list[str] = []
+        for group, is_weighted in cls._up_groups(server):
+            rank = group.get("rarityRank")
+            if not is_weighted and (not isinstance(rank, int) or rank not in ranks):
+                continue
+            names = weighted if is_weighted else ranks[rank]
+            for name in cls._character_names(group["charIdList"], characters):
+                if name not in names:
+                    names.append(name)
         return ranks[5], ranks[4], ranks[3], weighted
 
     @staticmethod

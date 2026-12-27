@@ -111,9 +111,10 @@ class GameDataSource:
         attempted_at = self._characters_attempted_at
         if attempted_at is not None and now - attempted_at < self.MISSING_RETRY_INTERVAL:
             return False
-        if ids - current.keys():
+        if any(char_id not in current for char_id in ids):
             return True
-        return bool(names - {str(item.get("name", "")) for item in current.values()})
+        # 卡池只按 ID 查询；仅公招等按名称查询的场景需要遍历角色摘要。
+        return bool(names) and not names.issubset({str(item.get("name", "")) for item in current.values()})
 
     @staticmethod
     def _summarize(table: Any) -> dict[str, dict[str, Any]]:
