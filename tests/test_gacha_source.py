@@ -7,7 +7,7 @@ import pytest
 
 from core.models import TimelineItem
 from core.renderer import CalendarRenderer
-from sources.gacha import GachaSource
+from sources.gacha import GachaSource, parse_overview_time
 
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
@@ -346,3 +346,109 @@ def test_specified_six_choices_resolve_character_names_without_normal_up():
     pool = _load_specified_six_pool(_specified_six_pool())
     assert pool["selectable"] == [f"角色{i}" for i in range(10)]
     assert not any(pool[key] for key in ("six", "five", "four", "weighted"))
+
+
+def test_malformed_groups_and_undisplayed_ranks_do_not_hide_valid_up_names():
+    normal = [None, {"charIdList": "bad"}, {"rarityRank": 2, "charIdList": ["low"]},
+              {"rarityRank": 5, "charIdList": ["a", "b", "a", None, {}, "bad"]}]
+    client = {"gachaPoolDetail": {"detailInfo": {
+        "upCharInfo": {"perCharList": normal},
+        "weightUpCharInfoList": [{"charIdList": ["b", "b", "c"]}],
+    }}}
+    characters = {"a": {"name": "甲"}, "b": {"name": "乙"}, "c": {"name": "丙"}, "bad": None}
+    raw = {"gachaPoolClient": [None, {"gachaPoolDetail": None}, client]}
+    assert GachaSource._up_char_ids(raw) == {"low", "a", "b", "c", "bad"}
+    assert GachaSource._up_names(client, characters) == (["甲", "乙"], [], [], ["乙", "丙"])
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_pool_window_is_inclusive_and_excludes_account_specific_pools(fallback):
+    start = datetime(2026, 8, 18, 4, tzinfo=CN_TZ)
+    end = datetime(2026, 8, 19, 4, tzinfo=CN_TZ)
+    lo, hi = int(start.timestamp()), int(end.timestamp())
+    rows = [
+        ("after", hi + 1, hi + 60, "NORMAL"),
+        ("opens", hi, hi + 60, "NORMAL"),
+        ("backflow", lo, hi, "BACKFLOW"),
+        ("invalid", None, hi, "NORMAL"),
+        ("closes", lo - 60, lo, "NORMAL"),
+        ("before", lo - 60, lo - 1, "NORMAL"),
+    ]
+    if fallback:
+        legacy = {"pool": {
+            key: {"id": key, "start": left, "end": right, "type": kind}
+            for key, left, right, kind in rows
+        }}
+        source = GachaSource(FakeHttp(RuntimeError("offline"), legacy), "pool_info.json")
+    else:
+        clients = [
+            {"gachaPoolId": key, "openTime": left, "endTime": right, "gachaRuleType": kind}
+            for key, left, right, kind in rows
+        ]
+        source = GachaSource(FakeHttp({"gachaPoolClient": clients}, {}))
+
+    pools = asyncio.run(source.pools(start, end, []))
+    assert [pool["id"] for pool in pools] == ["closes", "opens"]
+    assert pools[0]["end"] == start and pools[1]["start"] == end
+
+
+@pytest.mark.parametrize(("open_delta", "end_delta", "expected"), [
+    (120, -120, "first"),
+    (-120, 120, "first"),
+    (121, 0, "fallback"),
+    (0, -121, "fallback"),
+    (0, 6 * 3600, "fallback"),
+    (0, 6 * 3600 + 1, ""),
+    (-24 * 3600, 6 * 3600 + 1, "fallback"),  # 起止日期均相同时允许更大的时差
+])
+def test_overview_time_match_precedes_name_fallback(open_delta, end_delta, expected):
+    raw = _specified_six_pool(
+        gachaPoolName="【测试】寻访",
+        openTime=datetime(2026, 8, 18, 16, tzinfo=CN_TZ).timestamp() + open_delta,
+        endTime=datetime(2026, 9, 1, 4, tzinfo=CN_TZ).timestamp() + end_delta,
+    )
+    exact = {"name": "其他名称", "start": "2026-08-18 16:00", "end": "2026-09-01 04:00"}
+    pool = _load_specified_six_pool(raw, [
+        {"start": "bad", "end": "2026-09-01 04:00"},
+        {"name": "测试-寻访", "start": "2026-08-17 16:00", "end": "2026-09-01 04:00", "image": "fallback"},
+        {**exact, "image": "first"},
+        {**exact, "image": "second"},
+    ])
+    assert pool["image"] == expected
+    assert pool["name"] == "【测试】寻访"
+
+
+def test_cross_midnight_overview_keeps_source_order_and_does_not_cache_the_banner():
+    raw = _specified_six_pool(
+        gachaPoolName="跨日池", endTime=datetime(2026, 9, 1, 0, tzinfo=CN_TZ).timestamp()
+    )
+    row = {"start": "2026-08-18 16:00", "end": "2026-08-31 23:58", "image": "first"}
+    overview = [row, {**row, "end": "2026-09-01 00:01", "image": "second"}, {"start": None}]
+    assert _load_specified_six_pool(raw, overview)["image"] == "first"
+    row["image"] = "updated"
+    assert _load_specified_six_pool(raw, overview)["image"] == "updated"
+
+
+def test_overview_dates_are_parsed_at_most_once_per_refresh(monkeypatch):
+    class CountingDateTime(datetime):
+        calls = 0
+
+        @classmethod
+        def strptime(cls, value, fmt):
+            cls.calls += 1
+            return datetime.strptime(value, fmt)
+
+    parse_overview_time.cache_clear()
+    monkeypatch.setattr("sources.gacha.datetime", CountingDateTime)
+    clients = [{**_torappu_pool(), "gachaPoolId": f"NORM_{i}"} for i in range(12)]
+    source = GachaSource(FakeHttp({"gachaPoolClient": clients}, {}))
+    rows = [
+        {"name": f"旧池{i}", "start": f"2026-07-01 16:{i:02d}", "end": f"2026-07-15 03:{i:02d}"}
+        for i in range(39)
+    ]
+    rows.append({"name": "当期", "start": "2026-08-18 16:00", "end": "2026-09-01 03:59"})
+    pools = asyncio.run(source.pools(
+        datetime(2026, 8, 18, tzinfo=CN_TZ), datetime(2026, 9, 2, tzinfo=CN_TZ), rows,
+    ))
+    assert [pool["name"] for pool in pools] == ["当期"] * len(clients)
+    assert CountingDateTime.calls <= 2 * len(rows)

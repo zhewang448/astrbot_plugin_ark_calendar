@@ -5,13 +5,14 @@ import json
 import logging
 import sys
 from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from core.cache import JsonCache
-from core.config import config_report_sections, config_value
+from core.image_cache_manager import CalendarImageManager
 from core.models import CalendarSnapshot, RefreshOutcome, SourceState, TimelineItem
 from core.render_cache import CalendarImageCache
 from core.subscription import SubscriptionManager, OperatorWatchManager
@@ -60,7 +61,20 @@ def page(tmp_path, monkeypatch):
         five_star_up=["乙"],
         selectable=["丙"],
     )
-    snapshot = CalendarSnapshot(start, start[:10], start, end, gacha_pools=[event])
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root.parent))
+    service_cls = importlib.import_module(f"{root.name}.core.service").CalendarService
+    service = service_cls(root, tmp_path, config, logging.getLogger(__name__))
+    service._now = lambda: datetime.fromisoformat(start)
+    snapshot = CalendarSnapshot(
+        start,
+        start[:10],
+        start,
+        end,
+        gacha_pools=[event],
+        schema_version=service.SNAPSHOT_SCHEMA_VERSION,
+        data_config_hash=service._data_config_hash(),
+    )
     outcome = RefreshOutcome(
         quality="fallback",
         finished_at=start,
@@ -71,19 +85,14 @@ def page(tmp_path, monkeypatch):
             )
         ],
     )
-    service = NS(
-        last_snapshot=snapshot,
-        last_refresh_outcome=outcome,
-        cache=JsonCache(tmp_path / "cache"),
-        snapshot_with_outcome=AsyncMock(return_value=(snapshot, outcome)),
-        http=NS(history=[]),
-        report_sections=lambda: config_report_sections(config),
-        value=lambda *args: config_value(config, *args),
-        logger=logging.getLogger(__name__),
-    )
+    service.last_snapshot = service.last_known_good_snapshot = snapshot
+    service.last_refresh_outcome = outcome
+    service._build_snapshot = AsyncMock(return_value=snapshot)
+    service.snapshot_with_outcome = AsyncMock(wraps=service.snapshot_with_outcome)
+    service.on_snapshot = Mock()
     plugin = NS(
         data_dir=tmp_path,
-        context=NS(register_web_api=Mock()),
+        context=NS(register_web_api=Mock(), send_message=AsyncMock()),
         config=config,
         service=service,
         _value=service.value,
@@ -124,6 +133,7 @@ def test_ics_folding_stable_id_escape_and_deduplication(page):
     snapshot.events = [item, replace(item, id="bad", end=item.start)]
     result = asyncio.run(page.action())
     assert result["quality"] == "fallback"
+    assert result["time"] == snapshot.generated_at
     content = result["content"]
     assert content.endswith("END:VCALENDAR\r\n")
     assert content.count("BEGIN:VEVENT") == 1 and "DTSTART:20261212T060000Z" in content
@@ -132,6 +142,162 @@ def test_ics_folding_stable_id_escape_and_deduplication(page):
     uid = next(line for line in content.splitlines() if line.startswith("UID:"))
     item.name = "new"
     assert uid in asyncio.run(page.action())["content"]
+
+
+def assert_no_refresh_or_delivery(plugin):
+    plugin.service.snapshot_with_outcome.assert_not_called()
+    plugin.service._build_snapshot.assert_not_called()
+    plugin.service.on_snapshot.assert_not_called()
+    plugin.context.send_message.assert_not_called()
+    plugin.retry_delivery.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["preview", "render", "ics"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "cold",
+        "failed",
+        "expired",
+        "midnight",
+        "future",
+        "schema",
+        "config",
+        "bad_time",
+        "wrong_day",
+    ],
+)
+def test_read_actions_reject_unusable_snapshots_without_refresh(page, action, invalid):
+    service = page.plugin.service
+    service.last_refresh_outcome.quality = "fresh"
+    snapshot = service.last_snapshot
+    now = service._now()
+    if invalid == "cold":
+        service.last_snapshot = service.last_known_good_snapshot = None
+    elif invalid == "failed":
+        snapshot.refresh_quality = service.last_refresh_outcome.quality = "failed"
+    elif invalid == "expired":
+        snapshot.generated_at = (now - timedelta(hours=12, seconds=1)).isoformat()
+    elif invalid == "midnight":
+        service._now = lambda: now.replace(hour=0)
+        snapshot.generated_at = (service._now() - timedelta(seconds=1)).isoformat()
+        snapshot.calendar_date = snapshot.generated_at[:10]
+    elif invalid == "future":
+        snapshot.generated_at = (now + timedelta(seconds=1)).isoformat()
+    elif invalid == "schema":
+        snapshot.schema_version -= 1
+    elif invalid == "bad_time":
+        snapshot.generated_at = "invalid"
+    elif invalid == "wrong_day":
+        snapshot.calendar_date = "2026-12-11"
+    else:
+        service.config["basic"]["timeline_days"] += 1
+    page.request.json.return_value = {"action": action, "force": True}
+    result = asyncio.run(page.action())
+    assert result["status"] == 503 and "刷新数据" in result["error"]
+    page.plugin.image_manager.get_calendar_image.assert_not_called()
+    assert_no_refresh_or_delivery(page.plugin)
+
+
+@pytest.mark.parametrize("action", ["preview", "render", "ics"])
+@pytest.mark.parametrize(
+    "quality,age,expected",
+    [
+        ("fresh", 120, "fresh"),
+        ("degraded", 15, "degraded"),
+        ("fresh", 121, "fallback"),
+        ("fresh", 720, "fallback"),
+    ],
+)
+def test_read_actions_use_only_existing_data(page, action, quality, age, expected):
+    plugin = page.plugin
+    service = plugin.service
+    snapshot = service.last_snapshot
+    snapshot.generated_at = (service._now() - timedelta(minutes=age)).isoformat()
+    snapshot.refresh_quality = quality
+    service.last_refresh_outcome = RefreshOutcome(quality=quality)
+    plugin.image_manager.get_calendar_image.return_value = (b"png", "rendered", None)
+    page.request.json.return_value = {"action": action}
+    result = asyncio.run(page.action())
+    assert result["quality"] == expected and result["time"] == snapshot.generated_at
+    if action == "ics":
+        plugin.image_manager.get_calendar_image.assert_not_called()
+    else:
+        plugin.image_manager.get_calendar_image.assert_awaited_once_with(
+            snapshot, {}, use_cache=action == "preview"
+        )
+    assert service.last_refresh_outcome.quality == quality
+    assert not list(service.cache.root.iterdir())
+    assert_no_refresh_or_delivery(plugin)
+
+
+def test_expired_degraded_uses_only_complete_fallback(page):
+    service = page.plugin.service
+    service.last_refresh_outcome.quality = "degraded"
+    service.last_snapshot = replace(
+        service.last_snapshot,
+        refresh_quality="degraded",
+        gacha_pools=[],
+        generated_at=(service._now() - timedelta(hours=3)).isoformat(),
+    )
+    service.last_known_good_snapshot.generated_at = (
+        service._now() - timedelta(hours=4)
+    ).isoformat()
+    page.request.json.return_value = {"action": "ics"}
+    result = asyncio.run(page.action())
+    assert "测试寻访" in result["content"]
+    assert result["quality"] == "fallback"
+    assert result["time"] == service.last_known_good_snapshot.generated_at
+    overview = asyncio.run(page.overview())
+    assert overview["quality"] == "fallback" and overview["generated"] == result["time"]
+    service.last_known_good_snapshot = None
+    assert asyncio.run(page.action())["status"] == 503
+    overview = asyncio.run(page.overview())
+    assert overview["quality"] == "stale" and "仅供排查" in overview["warning"]
+    assert_no_refresh_or_delivery(page.plugin)
+
+
+def test_explicit_refresh_still_runs_the_normal_pipeline(page):
+    service = page.plugin.service
+    service.last_snapshot = service.last_known_good_snapshot = None
+    page.request.json.return_value = {"action": "refresh"}
+    assert "刷新完成" in asyncio.run(page.action())["message"]
+    service.snapshot_with_outcome.assert_awaited_once_with(force=True)
+    service._build_snapshot.assert_awaited_once_with()
+    service.on_snapshot.assert_called_once_with(service.last_snapshot)
+
+
+def test_already_fallback_cannot_outlive_shorter_fallback_window(page):
+    service = page.plugin.service
+    service.config["cache_and_render"] = {"snapshot_fallback_max_age_hours": 1}
+    service.last_snapshot.generated_at = (
+        service._now() - timedelta(hours=1, seconds=1)
+    ).isoformat()
+    page.request.json.return_value = {"action": "ics"}
+    assert asyncio.run(page.action())["status"] == 503
+    assert_no_refresh_or_delivery(page.plugin)
+
+
+def test_overview_does_not_migrate_subscription_files(page):
+    cache = page.plugin.subscription_manager.cache
+    record = {
+        "item_id": "1",
+        "item_name": "测试",
+        "item_type": "活动",
+        "end_time": "2026-12-15T15:00:00+08:00",
+        "user_id": "user",
+        "session_id": "test:GroupMessage:1",
+    }
+    cache.save_state(
+        "subscriptions.json", {"old": record, "bare": {**record, "session_id": "123"}}
+    )
+    path = cache.path("subscriptions.json")
+    before = path.read_bytes()
+    result = asyncio.run(page.overview())
+    assert len(result["subscriptions"]) == 1 and result["subscriptions"][0]["at"]
+    assert path.read_bytes() == before
+    assert not cache.path("subscriptions.json.bak").exists()
+    assert_no_refresh_or_delivery(page.plugin)
 
 
 def test_overview_timeline_announcement_history_and_partial_state(page):
@@ -199,12 +365,14 @@ def test_dashboard_settings_conflicts_invalid_values_and_restore(page):
 
 def test_preview_file_and_bytes_preserve_source_metadata(page, tmp_path):
     manager = page.plugin.image_manager.get_calendar_image
+    page.plugin.service.last_refresh_outcome.quality = "fresh"
     page.request.json.return_value = {"action": "preview"}
     image = tmp_path / "fallback.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
     manager.return_value = (image, "fallback", {"snapshot_generated_at": "earlier"})
     result = asyncio.run(page.action())
     assert result["type"] == "image/png" and result["time"] == "earlier"
+    assert result["quality"] == "fallback"
     assert (
         base64.b64decode(result["image"]) == image.read_bytes()
         and manager.await_args.kwargs["use_cache"]
@@ -213,6 +381,56 @@ def test_preview_file_and_bytes_preserve_source_metadata(page, tmp_path):
     manager.return_value = (b"\xff\xd8\xff" + "test".encode(), "rendered", None)
     result = asyncio.run(page.action())
     assert result["type"] == "image/jpeg" and not manager.await_args.kwargs["use_cache"]
+    assert result["quality"] == "fresh"
+    assert_no_refresh_or_delivery(page.plugin)
+
+
+def test_cached_image_uses_original_time_and_render_bypasses_it(page, monkeypatch):
+    from core import render_cache
+
+    plugin = page.plugin
+    service = plugin.service
+    service.last_refresh_outcome.quality = "fresh"
+    monkeypatch.setattr(render_cache, "datetime", NS(now=lambda tz: service._now()))
+    renderer = NS(
+        template_hash="test",
+        calendar=AsyncMock(return_value=render_cache.PNG_MAGIC + b"test"),
+    )
+    manager = plugin.image_manager = CalendarImageManager(
+        plugin.render_cache, renderer, service, plugin.config, service.logger
+    )
+    prior = replace(
+        service.last_snapshot,
+        generated_at=(service._now() - timedelta(minutes=10)).isoformat(),
+    )
+    plugin.render_cache.store(
+        render_cache.PNG_MAGIC + b"original", prior, manager._display_config(), 30, 2
+    )
+    page.request.json.return_value = {"action": "preview"}
+    preview = asyncio.run(page.action())
+    assert (preview["state"], preview["time"]) == ("cache", prior.generated_at)
+    renderer.calendar.assert_not_called()
+    page.request.json.return_value = {"action": "render"}
+    rendered = asyncio.run(page.action())
+    assert (rendered["state"], rendered["time"]) == (
+        "rendered",
+        service.last_snapshot.generated_at,
+    )
+    renderer.calendar.assert_awaited_once_with(service.last_snapshot)
+    assert_no_refresh_or_delivery(plugin)
+
+
+def test_missing_or_unrelated_cache_metadata_cannot_imply_fresh_image(page, tmp_path):
+    page.request.json.return_value = {"action": "preview"}
+    image = tmp_path / "cached.png"
+    image.write_bytes(b"\x89PNG")
+    page.plugin.image_manager.get_calendar_image.return_value = (image, "cache", None)
+    assert asyncio.run(page.action())["time"] == ""
+    page.plugin.render_cache.manifest_path.write_text(
+        json.dumps({"image": "other.png", "snapshot_generated_at": "other"}), "utf-8"
+    )
+    assert asyncio.run(page.action())["time"] == ""
+    assert_no_refresh_or_delivery(page.plugin)
 
 
 def test_retry_requires_explicit_confirmation(page):

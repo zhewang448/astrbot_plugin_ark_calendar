@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -30,7 +31,7 @@ from .models import (
     parse_iso,
 )
 from ..sources.anything_ics import AnythingIcsSource
-from ..sources.gacha import GachaSource
+from ..sources.gacha import GachaSource, parse_overview_time
 from ..sources.game_data import GameDataSource
 from ..sources.http import HttpClient, PublicResolver
 from ..sources.prts import PrtsSource, force_open_active, game_weekday
@@ -312,16 +313,38 @@ class CalendarService:
             return False
         try:
             generated = parse_iso(snapshot.generated_at).astimezone(CN_TZ)
-        except (TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             return False
         now = self._now()
         return (
             snapshot.schema_version == self.SNAPSHOT_SCHEMA_VERSION
-            and snapshot.data_config_hash == self._data_config_hash()
             and generated <= now
             and now.date() == generated.date()
+            and snapshot.calendar_date == generated.date().isoformat()
             and now - generated <= max_age
+            and snapshot.data_config_hash == self._data_config_hash()
         )
+
+    def cached_snapshot(self) -> tuple[CalendarSnapshot, str] | None:
+        """只读选择本地快照；不刷新、不改变刷新结果，也不触发订阅检查。"""
+        current = self.last_snapshot
+        if (
+            current is not None
+            and current.refresh_quality in ("fresh", "degraded")
+            and self.last_refresh_outcome.quality not in ("failed", "fallback")
+            and self._can_use_snapshot(current, self.cache_ttl())
+        ):
+            return current, current.refresh_quality
+
+        # TTL 到期或最近刷新失败时只允许使用同日、同配置的完整快照。
+        fallback = self.last_known_good_snapshot
+        if (
+            fallback is not None
+            and fallback.refresh_quality == "fresh"
+            and self._can_use_snapshot(fallback, self.snapshot_fallback_max_age())
+        ):
+            return fallback, "fallback"
+        return None
 
     def _save_source_cache(self, cache_name: str, data: Any, fetched_at: datetime | None = None) -> None:
         fetched = fetched_at or self._now()
@@ -432,7 +455,7 @@ class CalendarService:
             try:
                 if not isinstance(item, dict) or not str(item.get("name", "")).strip():
                     continue
-                if datetime.strptime(str(item["end"]), "%Y-%m-%d %H:%M") < datetime.strptime(str(item["start"]), "%Y-%m-%d %H:%M"):
+                if parse_overview_time(str(item["end"])) < parse_overview_time(str(item["start"])):
                     continue
                 valid += 1
             except (KeyError, TypeError, ValueError):
@@ -631,6 +654,19 @@ class CalendarService:
             rarity=info.get("rarity"),
         )
 
+    def _upcoming_birthdays(self, today: date) -> list[BirthdayGroup]:
+        groups = []
+        for offset in range(1, 10):
+            day = today + timedelta(days=offset)
+            records = self._birthdays_by_date.get((day.month, day.day), ())
+            if records:
+                groups.append(BirthdayGroup(
+                    day.month,
+                    day.day,
+                    [Operator(name=item["name"], birthday_month=day.month, birthday_day=day.day) for item in records],
+                ))
+        return groups
+
     async def _ensure_reference_data(self) -> None:
         assert self.anything and self.prts
         if not self._birthdays:
@@ -667,38 +703,30 @@ class CalendarService:
         home = await self._hydrate_home_highlights(home)
 
         today_records = self._birthdays_by_date.get((now.month, now.day), ())
-        upcoming_groups: list[BirthdayGroup] = []
+        upcoming_groups = self._upcoming_birthdays(now.date())
+        sections = self.report_sections()
+        recent = home.get("recent", [])[:4] if "recent_operators" in sections else []
         required_names = [item["name"] for item in today_records]
-        for offset in range(1, 10):
-            day = now + timedelta(days=offset)
-            records = self._birthdays_by_date.get((day.month, day.day), ())
-            if records:
-                upcoming_groups.append(BirthdayGroup(
-                    day.month,
-                    day.day,
-                    [Operator(name=item["name"], birthday_month=day.month, birthday_day=day.day) for item in records],
-                ))
-        required_names.extend(item.get("name", "") for item in home.get("recent", []))
+        required_names.extend(item.get("name", "") for item in recent if not item.get("avatar"))
         avatar_urls = await self._safe_avatar_urls(required_names)
         today_birthdays = [await self._operator_from_record(item, avatar_urls) for item in today_records]
 
         recent_operators: list[Operator] = []
-        if "recent_operators" in self.report_sections():
-            for item in home.get("recent", [])[:4]:
-                name = item.get("name", "")
-                if not name:
-                    continue
-                info = operator_index.get(name, {})
-                avatar = await self.assets.data_uri(
-                    item.get("avatar") or avatar_urls.get(name, ""),
-                    box=OPERATOR_AVATAR_BOX,
-                )
-                recent_operators.append(Operator(
-                    name,
-                    profession=info.get("profession", ""),
-                    rarity=info.get("rarity"),
-                    avatar=avatar,
-                ))
+        for item in recent:
+            name = item.get("name", "")
+            if not name:
+                continue
+            info = operator_index.get(name, {})
+            avatar = await self.assets.data_uri(
+                item.get("avatar") or avatar_urls.get(name, ""),
+                box=OPERATOR_AVATAR_BOX,
+            )
+            recent_operators.append(Operator(
+                name,
+                profession=info.get("profession", ""),
+                rarity=info.get("rarity"),
+                avatar=avatar,
+            ))
 
         # 活动与卡池两条链路互不依赖，并行执行可缩短慢网络下的总耗时。
         # 任一条抛错时立即取消另一条：裸 gather 只会向上传播异常而不取消兄弟任务，
@@ -745,7 +773,7 @@ class CalendarService:
             recent_operators=recent_operators,
             events=event_items,
             gacha_pools=gacha_items,
-            long_term_events=long_items if "long_term" in self.report_sections() else [],
+            long_term_events=long_items if "long_term" in sections else [],
             source_states=source_states,
             schema_version=self.SNAPSHOT_SCHEMA_VERSION,
             data_config_hash=self._data_config_hash(),
@@ -790,6 +818,13 @@ class CalendarService:
             result[key] = list(await asyncio.gather(*(hydrate(item, box) for item in items)))
         return result
 
+    async def _timeline_images(self, urls: Iterable[str], box: tuple[int, int]) -> dict[str, str]:
+        """在同一批、同一尺寸内合并图片请求，不跨快照缓存失败结果。"""
+        assert self.assets
+        unique = list(dict.fromkeys(url for url in urls if isinstance(url, str) and url))
+        encoded = await asyncio.gather(*(self.assets.data_uri(url, box=box) for url in unique))
+        return dict(zip(unique, encoded))
+
     async def _build_events(
         self,
         events_raw: list[dict],
@@ -799,27 +834,27 @@ class CalendarService:
         assert self.prts and self.assets
         selected: list[tuple[dict, datetime, datetime]] = []
         for raw in events_raw:
+            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"].strip():
+                continue
             try:
                 item_start = parse_iso(raw["start"]).astimezone(CN_TZ)
                 item_end = parse_iso(raw["end"]).astimezone(CN_TZ)
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             if item_end < start or item_start > end:
                 continue
             selected.append((raw, item_start, item_end))
-        details = await asyncio.gather(
-            *(self._event_detail(raw["name"]) for raw, _, _ in selected),
-        )
-        normalized_details = [detail if isinstance(detail, dict) else {} for detail in details]
-        images = await asyncio.gather(
-            *(
-                self.assets.data_uri(detail.get("image_url", ""), box=TIMELINE_IMAGE_BOX)
-                for detail in normalized_details
-            ),
+        # 同名活动共用详情，同一尺寸的相同图片只编码一次；日程本身不合并。
+        names = list(dict.fromkeys(raw["name"] for raw, _, _ in selected))
+        fetched = await asyncio.gather(*(self._event_detail(name) for name in names))
+        details = {name: detail if isinstance(detail, dict) else {} for name, detail in zip(names, fetched)}
+        images = await self._timeline_images(
+            (detail.get("image_url", "") for detail in details.values()), TIMELINE_IMAGE_BOX
         )
         event_items: list[TimelineItem] = []
         long_items: list[TimelineItem] = []
-        for (raw, item_start, item_end), detail, image in zip(selected, normalized_details, images):
+        for raw, item_start, item_end in selected:
+            detail = details[raw["name"]]
             duration = item_end - item_start
             model = TimelineItem(
                 id=str(raw.get("id", raw["name"])),
@@ -829,7 +864,7 @@ class CalendarService:
                 start=item_start.isoformat(),
                 end=item_end.isoformat(),
                 exchange_end=detail.get("exchange_end", ""),
-                image=image,
+                image=images.get(str(detail.get("image_url", "")), ""),
                 is_long_term=duration > timedelta(days=45),
             )
             (long_items if model.is_long_term else event_items).append(model)
@@ -871,16 +906,7 @@ class CalendarService:
         pools_raw = await self.gacha.pools(start, end, overview)
         pools = await self._build_gacha_items(pools_raw)
         today_records = self._birthdays_by_date.get((target_day.month, target_day.day), ())
-        upcoming_groups: list[BirthdayGroup] = []
-        for offset in range(1, 10):
-            day = target_now + timedelta(days=offset)
-            records = self._birthdays_by_date.get((day.month, day.day), ())
-            if records:
-                upcoming_groups.append(BirthdayGroup(
-                    day.month,
-                    day.day,
-                    [Operator(name=item["name"], birthday_month=day.month, birthday_day=day.day) for item in records],
-                ))
+        upcoming_groups = self._upcoming_birthdays(target_day)
         avatar_urls = await self._safe_avatar_urls([item["name"] for item in today_records])
         today_birthdays = [await self._operator_from_record(item, avatar_urls) for item in today_records]
         return CalendarSnapshot(
@@ -898,6 +924,20 @@ class CalendarService:
             data_config_hash=self._data_config_hash(),
         )
 
+    def _gacha_source_states(self, now: datetime) -> list[SourceState]:
+        assert self.gacha
+        return [
+            SourceState(
+                name=item["name"],
+                ok=bool(item["ok"]),
+                updated_at=now.isoformat(),
+                message=str(item.get("message", "") or ""),
+                event_key=str(item.get("event_key", "") or ""),
+                status=str(item.get("status", "fresh" if item.get("ok") else "failed")),
+            )
+            for item in self.gacha.last_source_states
+        ]
+
     async def _load_gacha_pools(
         self,
         start: datetime,
@@ -909,30 +949,9 @@ class CalendarService:
         try:
             pools = await self.gacha.pools(start, end, overview)
             self._save_source_cache("gacha_pools.json", [self._serialize_pool(item) for item in pools], now)
-            states = [
-                SourceState(
-                    name=item["name"],
-                    ok=bool(item["ok"]),
-                    updated_at=now.isoformat(),
-                    message=str(item.get("message", "") or ""),
-                    event_key=str(item.get("event_key", "") or ""),
-                    status=str(item.get("status", "fresh" if item.get("ok") else "failed")),
-                )
-                for item in self.gacha.last_source_states
-            ]
-            return pools, states
+            return pools, self._gacha_source_states(now)
         except Exception as exc:
-            states = [
-                SourceState(
-                    name=item["name"],
-                    ok=bool(item["ok"]),
-                    updated_at=now.isoformat(),
-                    message=str(item.get("message", "") or ""),
-                    event_key=str(item.get("event_key", "") or ""),
-                    status=str(item.get("status", "fresh" if item.get("ok") else "failed")),
-                )
-                for item in self.gacha.last_source_states
-            ]
+            states = self._gacha_source_states(now)
             if not states:
                 states.append(SourceState(
                     "ArknightsGachaData",
@@ -950,7 +969,7 @@ class CalendarService:
                         pool = dict(item)
                         pool["start"] = parse_iso(pool["start"]).astimezone(CN_TZ)
                         pool["end"] = parse_iso(pool["end"]).astimezone(CN_TZ)
-                    except (KeyError, TypeError, ValueError):
+                    except (KeyError, TypeError, ValueError, AttributeError):
                         continue
                     if pool["end"] >= start and pool["start"] <= end:
                         pools.append(pool)
@@ -1005,51 +1024,22 @@ class CalendarService:
                 for pool in pools_raw
             ),
         )
-        detail_images = []
         if "pool_details" in self.report_sections():
             detail_images = await asyncio.gather(
                 *(self._gacha_image(pool, POOL_DETAIL_IMAGE_BOX, quality=100, fit="contain", force_webp=True) for pool in pools_raw),
             )
         else:
             detail_images = [""] * len(pools_raw)
-        up_lists: list[tuple[list[str], list[str]]] = []
-        for pool in pools_raw:
+        result: list[TimelineItem] = []
+        for pool, image, detail_image in zip(pools_raw, primary_images, detail_images):
             cached = (
                 previous.get(pool.get("id", ""))
                 if not pool.get("has_up_data")
                 else None
             )
-            up_lists.append((
-                list(pool.get("six", [])) or (list(cached.six_star_up) if cached else []),
-                list(pool.get("weighted", [])) or (list(cached.weighted_up) if cached else []),
-            ))
-        # 没有卡池图时用前两位六星头像代替；所有卡池的头像地址合并成一次批量查询。
-        portrait_names = [
-            name
-            for image, (six, _) in zip(primary_images, up_lists)
-            if not image
-            for name in six[:2]
-        ]
-        portrait_urls = await self._safe_avatar_urls(portrait_names) if portrait_names else {}
-        result: list[TimelineItem] = []
-        for pool, image, detail_image, (six, weighted) in zip(pools_raw, primary_images, detail_images, up_lists):
             unpublished = bool(pool.get("unpublished")) or pool.get("name") == "未知卡池"
             item_type = self.gacha.label(pool.get("type", ""), pool.get("name", ""), unpublished)
             display_name = item_type if unpublished else pool.get("name", "")
-            images: list[str] = []
-            if not image and six:
-                images = list(await asyncio.gather(
-                    *(
-                        self.assets.data_uri(portrait_urls.get(name, ""), box=TIMELINE_PORTRAIT_BOX)
-                        for name in six[:2]
-                    ),
-                ))
-                images = [item for item in images if item]
-            cached = (
-                previous.get(pool.get("id", ""))
-                if not pool.get("has_up_data")
-                else None
-            )
             result.append(
                 TimelineItem(
                     id=pool.get("id", ""),
@@ -1060,9 +1050,10 @@ class CalendarService:
                     end=pool["end"].isoformat(),
                     image=image,
                     detail_image=detail_image,
-                    images=images,
-                    six_star_up=six,
-                    weighted_up=weighted,
+                    six_star_up=list(pool.get("six", []))
+                    or (list(cached.six_star_up) if cached else []),
+                    weighted_up=list(pool.get("weighted", []))
+                    or (list(cached.weighted_up) if cached else []),
                     five_star_up=list(pool.get("five", []))
                     or (list(cached.five_star_up) if cached else []),
                     four_star_up=list(pool.get("four", []))
@@ -1071,6 +1062,17 @@ class CalendarService:
                     or (list(cached.selectable) if cached else []),
                 )
             )
+        # 缺图时只补前两位六星，保留各卡池的名单顺序，共用同一张头像的编码结果。
+        missing = [item for item in result if not item.image and item.six_star_up]
+        if missing:
+            names = [name for item in missing for name in item.six_star_up[:2]]
+            urls = await self._safe_avatar_urls(names)
+            portraits = await self._timeline_images(urls.values(), TIMELINE_PORTRAIT_BOX)
+            for item in missing:
+                item.images = [
+                    portrait for name in item.six_star_up[:2]
+                    if (portrait := portraits.get(urls.get(name, "")))
+                ]
         return result
 
     async def _operator_from_record(
@@ -1079,24 +1081,17 @@ class CalendarService:
         avatar_urls: dict[str, str] | None = None,
     ) -> Operator:
         assert self.assets
-        name = record["name"]
-        birthday = record.get("birthday") or {}
-        info = self._operator_index.get(name, {})
+        operator = self._operator_summary(record)
         # 空 dict 表示已批量查询过但没有结果（例如 PRTS 不可用），不能再逐条重查。
-        urls = avatar_urls if avatar_urls is not None else await self._safe_avatar_urls([name])
-        avatar = await self.assets.data_uri(urls.get(name, ""), box=BIRTHDAY_AVATAR_BOX)
-        return Operator(
-            name=name,
-            birthday_month=birthday.get("month"),
-            birthday_day=birthday.get("day"),
-            profession=info.get("profession", ""),
-            rarity=info.get("rarity"),
-            avatar=avatar,
-        )
+        urls = avatar_urls if avatar_urls is not None else await self._safe_avatar_urls([operator.name])
+        operator.avatar = await self.assets.data_uri(urls.get(operator.name, ""), box=BIRTHDAY_AVATAR_BOX)
+        return operator
 
     async def _safe_avatar_urls(self, names: list[str]) -> dict[str, str]:
         assert self.prts
         unique_names = list(dict.fromkeys(name for name in names if name))
+        if not unique_names:
+            return {}
         cached = getattr(self, "_avatar_url_cache", None)
         if cached is None:
             loaded = self.cache.load("avatar_urls.json")

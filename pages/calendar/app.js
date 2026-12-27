@@ -1,4 +1,4 @@
-const bridge = window.AstrBotPluginPage,
+const bridge = window.AstrBotPluginView ?? window.AstrBotPluginPage,
   $ = (s) => document.querySelector(s);
 const esc = (value) =>
   String(value ?? "").replace(
@@ -111,6 +111,7 @@ const quality = {
   degraded: "部分降级",
   failed: "刷新失败",
   cached: "本地快照",
+  stale: "快照已失效",
   empty: "尚无快照",
 };
 const themes = { rhodes: "罗德岛", night: "深海夜航", paper: "旧日档案" };
@@ -458,7 +459,7 @@ function settings() {
     '</div><div class="bar" style="margin-top:18px">' +
     action("reset", "撤销编辑") +
     action("save", "保存模板", "", "primary") +
-    '</div><p style="margin-top:12px">保存后可预览实际渲染的日历。</p>' +
+    '</div><p style="margin-top:12px">预览使用已保存模板和本地快照。更改数据栏目后可能需要刷新数据。</p>' +
     action("preview", "预览已保存模板", "", "light") +
     "</section></div>"
   );
@@ -554,7 +555,7 @@ function render() {
               '</p></div><b class="' +
               (x.success ? "good" : "bad") +
               '">' +
-              (x.success ? "已送达" : "失败") +
+              (x.success ? "已提交" : "失败") +
               "</b>" +
               (!x.success &&
               data.pending.includes(x.id) &&
@@ -608,8 +609,11 @@ function render() {
           action("help", "预热缺失图片") +
           "</div>",
       );
+  const hint = ["home", "cache", "sources"].includes(view)
+    ? '<p style="margin-bottom:12px">预览、重新渲染和导出 ICS 只使用本地快照，不触发推送。「刷新数据」会访问数据源，可能触发提醒。</p>'
+    : "";
   $("#content").innerHTML =
-    (data.warning ? '<p class="bad">' + esc(data.warning) + "</p>" : "") + html;
+    (data.warning ? '<p class="bad">' + esc(data.warning) + "</p>" : "") + hint + html;
   reveal();
 }
 document.addEventListener("change", (e) => {
@@ -730,21 +734,23 @@ document.addEventListener("click", async (e) => {
         a.download = "ark-" + r.date + ".ics";
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-        notify("已生成 iCalendar 文件 · " + (quality[r.quality] || r.quality));
+        notify(
+          "已导出 ICS · " + (quality[r.quality] || r.quality) +
+            " · 快照时间 " + time(r.time) + " 北京时间",
+        );
         return;
       }
       if (r.image) {
         const img = document.createElement("img");
         img.src = "data:" + r.type + ";base64," + r.image;
         img.alt = "日历预览";
-        modal(
-          (r.state === "fallback"
-            ? "回退图片"
-            : quality[r.quality] || "日历预览") +
-            " · " +
-            time(r.time),
-          img,
-        );
+        const source = r.state === "fallback"
+          ? "渲染失败，显示回退图片"
+          : (r.state === "cache" ? "缓存图片" : "日历预览") +
+            " · " + (quality[r.quality] || "本地快照");
+        const stamp = r.time ? time(r.time) + " 北京时间" : "未知";
+        modal(source + " · 图片快照时间 " + stamp, img);
+        if (view !== "cache") return;
       }
       await reload();
       notify(r.message || "");
@@ -752,7 +758,7 @@ document.addEventListener("click", async (e) => {
     act === "refresh"
       ? "正在更新日程与卡池…"
       : ["preview", "render"].includes(act)
-        ? "正在生成完整日历图片…"
+        ? "正在使用本地快照生成日历图片…"
         : "正在处理…",
   );
 });

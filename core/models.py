@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 
 
@@ -142,5 +143,7 @@ class CalendarSnapshot:
         )
 
 
+@lru_cache(maxsize=2048)
 def parse_iso(value: str) -> datetime:
+    """复用相同的不可变时间值；当前时间、时区转换和过期判断仍由调用方实时处理。"""
     return datetime.fromisoformat(value.replace("Z", "+00:00"))

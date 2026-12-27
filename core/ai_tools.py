@@ -1,4 +1,4 @@
-"""AstrBot LLM Tool 定义：返回结构化文本；仅公招结果图工具会额外向当前会话发送图片。"""
+"""AstrBot 工具：返回结构化文本；公招结果图和订阅确认提示直发当前会话。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,11 @@ from typing import Any
 
 import astrbot.api.message_components as Comp
 from astrbot.api.event import MessageChain
-from astrbot.core.agent.tool import FunctionTool, ToolSet
+
+try:
+    from astrbot.api import FunctionTool, ToolSet
+except ImportError:  # 兼容尚未从公共 API 导出工具类型的版本。
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
 
 from .ai_context import (
     compact_json_data,
@@ -18,7 +22,6 @@ from .ai_context import (
     timeline_item_data,
 )
 from .recruitment_calculator import RecruitmentCalculator
-from .subscription import drop_paired_shops, match_by_name
 
 TOOL_NAMES = (
     "ark_calendar_today",
@@ -56,13 +59,66 @@ def _json(value: Any) -> str:
     return json.dumps(compact_json_data(value), ensure_ascii=False, separators=(",", ":"))
 
 
+class CalendarTool(FunctionTool):
+    """AstrBot 按工具类的模块判断所属插件，而非按 handler 所在模块。"""
+
+
 def _tool(name: str, description: str, properties: dict[str, Any], required: list[str], handler) -> FunctionTool:
-    return FunctionTool(
+    return CalendarTool(
         name=name,
         description=description,
         parameters={"type": "object", "properties": properties, "required": required},
         handler=handler,
     )
+
+
+def _tool_registry(context: Any) -> list[FunctionTool] | None:
+    getter = getattr(context, "get_llm_tool_manager", None)
+    registry = getattr(getter(), "func_list", None) if callable(getter) else None
+    return registry if isinstance(registry, list) else None
+
+
+def unregister_ai_tools(plugin: Any) -> None:
+    """只移除当前实例实际注册的对象；按名称删除可能误删后装的同名工具。"""
+    owned = getattr(plugin, "_registered_ai_tools", ())
+    if not owned:
+        return
+    registry = _tool_registry(plugin.context)
+    if registry is not None:
+        owned_ids = {id(tool) for tool in owned}
+        registry[:] = [tool for tool in registry if id(tool) not in owned_ids]
+    plugin._registered_ai_tools = ()
+
+
+def register_ai_tools(plugin: Any) -> None:
+    """重载时替换本实例的工具，不接管外部同名工具（包括被停用的工具）。"""
+    unregister_ai_tools(plugin)
+    logger = plugin.service.logger
+    if not plugin.service.value("ai", "enabled", False):
+        logger.info("方舟日历 AI 工具未启用。")
+        return
+    add = getattr(plugin.context, "add_llm_tools", None)
+    registry = _tool_registry(plugin.context)
+    if not callable(add) or registry is None:
+        logger.warning("当前 AstrBot 版本无法安全管理 AI 工具，已跳过注册。")
+        return
+
+    # add_llm_tools 遇到同名工具会先删除原工具，必须在调用前排除。
+    taken = {tool.name for tool in registry}
+    tools = build_ai_tools(plugin).tools
+    for tool in tools:
+        if tool.name in taken:
+            logger.warning("已存在同名工具，跳过注册：%s", tool.name)
+    batch = tuple(tool for tool in tools if tool.name not in taken)
+    if not batch:
+        return
+    plugin._registered_ai_tools = batch
+    try:
+        add(*batch)
+    except Exception:
+        unregister_ai_tools(plugin)
+        raise
+    logger.info("方舟日历 AI 工具已注册：%s", ", ".join(tool.name for tool in batch))
 
 
 def build_ai_tools(plugin: Any) -> ToolSet:
@@ -209,66 +265,17 @@ def build_ai_tools(plugin: Any) -> ToolSet:
             "as_of": report.get("date"),
         })
 
+    # 兼容旧版调用传入的 confirmed，但模型的参数永远不能替代用户确认。
     async def subscribe(event, item_name: str, remind_time: str = "12:00", confirmed: bool = False):
-        if not allow_mutations:
-            return _json({"ok": False, "error": "subscription_mutations_disabled"})
-        from .command_args import parse_hhmm
-
-        name = str(item_name or "").strip()
-        normalized_time = parse_hhmm(str(remind_time or "12:00"))
-        if not name:
-            return _json({"ok": False, "error": "item_name_required"})
-        if normalized_time is None:
-            return _json({"ok": False, "error": "invalid_remind_time", "expected": "HH:MM"})
-        snapshot = await plugin.service.snapshot()
-        matches = plugin._find_timeline_items(snapshot, name)
-        if not matches and name.casefold() in {"下个卡池", "下一个卡池", "next pool"}:
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-
-            now = datetime.now(ZoneInfo("Asia/Shanghai"))
-            future = [item for item in snapshot.gacha_pools if item.start and item.start > now.isoformat()]
-            matches = sorted(future, key=lambda item: item.start)[:1]
-        if not matches:
-            return _json({"ok": False, "error": "item_not_found", "query": name})
-        if len(matches) > 1:
-            return _json({"ok": False, "error": "multiple_matches", "candidates": [item.name for item in matches[:10]]})
-        item = matches[0]
-        preview = {"item_name": item.name, "item_type": item.category, "end_time": item.end, "remind_time": normalized_time}
-        if not confirmed:
-            return _json({"ok": False, "requires_confirmation": True, "action": "subscribe", **preview})
-        user_id = str(event.message_obj.sender.user_id)
-        session_id = event.unified_msg_origin
-        subscription = plugin.subscription_manager.add_subscription(item, user_id, session_id, normalized_time)
-        plugin._ensure_subscription_scheduler()
-        return _json({"ok": True, "action": "subscribed", "item_name": subscription.item_name, "end_time": subscription.end_time, "remind_time": subscription.remind_time, "remind_at": subscription.remind_at})
+        return _json(await plugin.ai_confirmation.preview(event, "subscribe", item_name, remind_time))
 
     async def unsubscribe(event, item_name: str, confirmed: bool = False):
-        if not allow_mutations:
-            return _json({"ok": False, "error": "subscription_mutations_disabled"})
-        name = str(item_name or "").strip()
-        if not name:
-            return _json({"ok": False, "error": "item_name_required"})
-        user_id = str(event.message_obj.sender.user_id)
-        session_id = event.unified_msg_origin
-        records = plugin.subscription_manager.get_user_subscriptions(user_id, session_id)
-        matches = drop_paired_shops(match_by_name(records, name, lambda item: item.item_name))
-        if not matches:
-            return _json({"ok": False, "error": "subscription_not_found", "query": name})
-        if len(matches) > 1:
-            return _json({"ok": False, "error": "multiple_matches", "candidates": [item.item_name for item in matches[:10]]})
-        item = matches[0]
-        if not confirmed:
-            return _json({"ok": False, "requires_confirmation": True, "action": "unsubscribe", "item_name": item.item_name, "end_time": item.end_time})
-        removed = plugin.subscription_manager.remove_subscription(item.item_id, user_id, session_id)
-        if removed:
-            plugin._schedule_next_subscription_reminder()
-        return _json({"ok": removed, "action": "unsubscribed" if removed else "subscription_not_found", "item_name": item.item_name})
+        return _json(await plugin.ai_confirmation.preview(event, "unsubscribe", item_name))
 
     async def subscriptions(event):
         user_id = str(event.message_obj.sender.user_id)
         session_id = event.unified_msg_origin
-        records = plugin.subscription_manager.get_user_subscriptions(user_id, session_id)
+        records = plugin.subscription_manager.get_user_subscriptions(user_id, session_id, read_only=True)
         return _json(
             {
                 "subscriptions": [
@@ -318,7 +325,7 @@ def build_ai_tools(plugin: Any) -> ToolSet:
         _tool("ark_calendar_subscriptions", "查询当前用户在当前会话中的活动和卡池订阅。", {}, [], subscriptions),
         _tool("ark_calendar_status", "查询数据源刷新质量、缓存使用情况和来源状态。", {}, [], status),
         _tool("ark_calendar_bilibili", "查询官方 B 站动态的文字摘要和链接。", {"limit": {"type": "integer", "description": "最多返回条数"}}, [], bilibili),
-        _tool("ark_calendar_subscribe", "添加活动或卡池订阅。首次调用只返回确认预览，确认后再次传 confirmed=true 才会写入。", {"item_name": {"type": "string", "description": "活动或卡池名称"}, "remind_time": {"type": "string", "description": "HH:MM，默认 12:00"}, "confirmed": {"type": "boolean", "description": "用户已明确确认时传 true"}}, ["item_name"], subscribe),
-        _tool("ark_calendar_unsubscribe", "取消当前用户在当前会话中的订阅。首次调用只返回确认预览，确认后再次传 confirmed=true 才会写入。", {"item_name": {"type": "string", "description": "活动或卡池名称"}, "confirmed": {"type": "boolean", "description": "用户已明确确认时传 true"}}, ["item_name"], unsubscribe),
+        _tool("ark_calendar_subscribe", "预览活动或卡池订阅。仅生成预览，不写入；须由用户在当前会话中亲自确认。", {"item_name": {"type": "string", "description": "活动或卡池名称"}, "remind_time": {"type": "string", "description": "HH:MM，默认 12:00"}}, ["item_name"], subscribe),
+        _tool("ark_calendar_unsubscribe", "预览取消当前用户在当前会话中的订阅。仅生成预览，不写入；须由用户在当前会话中亲自确认。", {"item_name": {"type": "string", "description": "活动或卡池名称"}}, ["item_name"], unsubscribe),
     ]
     return ToolSet([tool for tool in tools if tool.name in enabled_names])

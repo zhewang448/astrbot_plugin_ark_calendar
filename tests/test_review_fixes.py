@@ -94,6 +94,24 @@ def test_match_by_name_prefers_exact_match_over_fuzzy():
     assert match_by_name(names, "  ", str) == []
 
 
+def test_gacha_id_cache_hit_does_not_scan_character_names():
+    class Characters(dict):
+        scans = 0
+
+        def values(self):
+            self.scans += 1
+            return super().values()
+
+    source = GameDataSource(None)
+    source._characters_fetched_at = datetime.now().astimezone()
+    table = Characters({str(i): {"name": f"角色{i}"} for i in range(1000)})
+    assert not source._needs_refresh(table, {"42"}, set(), 100)
+    assert source._needs_refresh(table, {"missing"}, set(), 100)
+    assert table.scans == 0
+    assert not source._needs_refresh(table, set(), {"角色42"}, 100)
+    assert source._needs_refresh(table, set(), {"未收录"}, 100)
+
+
 class GachaHttp:
     """torappu/legacy/weedy 均可用；角色表请求计数，第二次起可配置为失败。"""
 
