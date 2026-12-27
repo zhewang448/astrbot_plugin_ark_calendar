@@ -2,7 +2,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.26.8-00a8c6.svg)](https://github.com/AstrBotDevs/AstrBot)
 
-[下载 v2.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.0.0/astrbot_plugin_ark_calendar-v2.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/tag/v2.0.0)
+[下载 v2.1.0 安装包](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.1.0/astrbot_plugin_ark_calendar-v2.1.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/download/v2.1.0/astrbot_plugin_ark_calendar-v2.1.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_ark_calendar/releases/tag/v2.1.0)
 
 ## 访问统计
 
@@ -12,9 +12,9 @@
 
 明日方舟信息聚合与查询插件。插件聚合 PRTS、anything-ics 与 Torappu，生成罗德岛风格的活动、寻访和作战图片，并提供订阅、生日、B站动态和公开招募工具。
 
-当前版本：`v2.0.0`。开发分支的[未发布改动](CHANGELOG.md#未发布)不包含在上面的版本安装包中。
+当前版本：`v2.1.0`。AI 调整订阅改为先预览、再由本人确认。管理页预览不再隐式刷新数据，批量重试复用同一轮准备的日报和周报。详见[更新日志](CHANGELOG.md)。
 
-**升级前请确认 AstrBot ≥ 4.26.8。** 较早版本可能无法识别插件使用的字典配置。若安装或重载时出现 `dict` 类型错误，请先核对 AstrBot 版本，保留插件数据和配置。详见[升级与恢复](docs/operation.md#升级到-v200)。
+**升级前请确认 AstrBot ≥ 4.26.8。** 较早版本可能无法识别插件使用的字典配置。若安装或重载时出现 `dict` 类型错误，请先核对 AstrBot 版本，保留插件数据和配置。详见[升级与恢复](docs/operation.md#升级到-v210)。
 
 ## 文档导航
 
@@ -70,11 +70,11 @@
 
 **罗德岛深色时间轴**
 
-![罗德岛深色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-dark.png)
+![罗德岛深色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.1.0/.github/screenshots/calendar-1440-home-dark.png)
 
 **纸色时间轴**
 
-![纸色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.0.0/.github/screenshots/calendar-1440-home-light.png)
+![纸色时间轴](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_ark_calendar/v2.1.0/.github/screenshots/calendar-1440-home-light.png)
 
 </details>
 
